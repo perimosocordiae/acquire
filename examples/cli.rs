@@ -1,4 +1,4 @@
-use acquire::game::{GameState, TurnAction, TurnPhase, MAX_NUM_CHAINS};
+use acquire::game::{GameState, MAX_NUM_CHAINS, TurnAction, TurnPhase};
 use std::error::Error;
 
 fn main() {
@@ -11,7 +11,7 @@ fn main() {
         chain_name(5).to_owned(),
         chain_name(6).to_owned(),
     ];
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let mut game = GameState::new(4, &mut rng, chain_names);
     print!("{}", game);
 

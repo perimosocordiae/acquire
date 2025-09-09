@@ -43,7 +43,7 @@ impl Player {
             self.stocks
                 .iter()
                 .enumerate()
-                .filter(|(_, &num_stocks)| num_stocks > 0)
+                .filter(|(_, num_stocks)| **num_stocks > 0)
                 .map(|(i, &num_stocks)| format!("{}: {}", chain_names[i], num_stocks))
                 .collect::<Vec<String>>()
                 .join(", "),
@@ -244,7 +244,7 @@ impl GameState {
             chain_names,
         };
         let turn_state = TurnState {
-            player: rng.gen_range(0..num_players),
+            player: rng.random_range(0..num_players),
             phase: TurnPhase::PlaceTile((0..6).collect()),
         };
         Self {
@@ -315,7 +315,7 @@ impl GameState {
             .collect::<Vec<usize>>();
         // Check for new chain creation.
         if neighbor_chains.is_empty() {
-            return if self.board.chain_sizes.iter().any(|&size| size == 0) {
+            return if self.board.chain_sizes.contains(&0) {
                 TilePlayability::Playable
             } else {
                 TilePlayability::TemporarilyUnplayable
@@ -371,7 +371,7 @@ impl GameState {
                     .chain_sizes
                     .iter()
                     .enumerate()
-                    .filter(|(_, &size)| size == 0)
+                    .filter(|&(_, &size)| size == 0)
                     .map(|(i, _)| i)
                     .collect::<Vec<usize>>();
                 self.turn_state.phase = TurnPhase::CreateChain(tile, available_chains);
@@ -460,11 +460,11 @@ impl GameState {
                     if *cell == GridCell::Dummy {
                         *cell = winner_chain;
                         new_hotels += 1;
-                    } else if let Some(idx) = cell.to_chain_index() {
-                        if loser_chains.contains(&idx) {
-                            *cell = winner_chain;
-                            new_hotels += 1;
-                        }
+                    } else if let Some(idx) = cell.to_chain_index()
+                        && loser_chains.contains(&idx)
+                    {
+                        *cell = winner_chain;
+                        new_hotels += 1;
                     }
                 }
             }
@@ -828,7 +828,7 @@ mod tests {
             "P".to_owned(),
             "Q".to_owned(),
         ];
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         GameState::new(2, &mut rng, chain_names)
     }
 

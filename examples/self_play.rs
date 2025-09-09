@@ -23,7 +23,7 @@ fn main() {
         "Q".to_owned(),
     ];
     let args = Args::parse();
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
 
     let num_players = args.agents.len();
     for game_idx in 0..args.games {

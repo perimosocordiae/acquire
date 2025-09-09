@@ -1,7 +1,7 @@
-use rand::seq::SliceRandom;
 use rand::Rng;
+use rand::seq::IndexedRandom;
 
-use crate::game::{GameState, TurnAction, TurnPhase, MAX_NUM_CHAINS};
+use crate::game::{GameState, MAX_NUM_CHAINS, TurnAction, TurnPhase};
 
 pub trait Agent {
     fn choose_action(&self, game: &GameState) -> TurnAction;
@@ -20,7 +20,7 @@ pub fn create_agent(difficulty: usize) -> Box<dyn Agent + Send> {
 struct RandomAgent;
 impl Agent for RandomAgent {
     fn choose_action(&self, game: &GameState) -> TurnAction {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         match &game.turn_state.phase {
             TurnPhase::PlaceTile(tile_inds) => {
                 let tile_idx = tile_inds.choose(&mut rng).unwrap();
@@ -39,7 +39,7 @@ impl Agent for RandomAgent {
                 let loser_idx = loser_inds[0];
                 let loser_shares = game.players[*player_idx].stocks[loser_idx];
                 // TODO: Enable trading shares as well as selling them.
-                let num_sold = rng.gen_range(0..=loser_shares);
+                let num_sold = rng.random_range(0..=loser_shares);
                 TurnAction::ResolveMerger(num_sold, 0)
             }
             TurnPhase::BuyStock(buyable_amounts) => {
@@ -118,7 +118,7 @@ mod tests {
             "P".to_owned(),
             "Q".to_owned(),
         ];
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         GameState::new(2, &mut rng, chain_names)
     }
 
