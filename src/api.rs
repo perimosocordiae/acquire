@@ -1,4 +1,4 @@
-use blau_api::{GameAPI, PlayerInfo, Result};
+use blau_api::{DynSafeGameAPI, GameAPI, PlayerInfo, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -169,6 +169,32 @@ impl GameAPI for AcquireAPI {
         })
     }
 
+    fn start<F: FnMut(&str, &str)>(&mut self, game_id: i64, mut notice_cb: F) -> Result<()> {
+        let msg = format!(r#"{{"action": "start", "game_id": {game_id}}}"#);
+        for idx in self.human_player_idxs() {
+            notice_cb(self.player_ids[idx].as_str(), &msg);
+        }
+        // Advance to wait for the next player action.
+        self.process_agents(notice_cb)?;
+        Ok(())
+    }
+
+    fn process_action<F: FnMut(&str, &str)>(
+        &mut self,
+        action: &str,
+        mut notice_cb: F,
+    ) -> Result<()> {
+        if self.game_over {
+            return Err("Game is over".into());
+        }
+        let action: TurnAction = serde_json::from_str(action)?;
+        self.do_action(action, &mut notice_cb)?;
+        // Advance to wait for the next player action.
+        self.process_agents(&mut notice_cb)?;
+        Ok(())
+    }
+}
+impl DynSafeGameAPI for AcquireAPI {
     fn is_game_over(&self) -> bool {
         self.game_over
     }
@@ -193,31 +219,6 @@ impl GameAPI for AcquireAPI {
             .position(|id| id == player_id)
             .ok_or("Unknown player ID")?;
         self.view(player_idx)
-    }
-
-    fn start<F: FnMut(&str, &str)>(&mut self, game_id: i64, mut notice_cb: F) -> Result<()> {
-        let msg = format!(r#"{{"action": "start", "game_id": {game_id}}}"#);
-        for idx in self.human_player_idxs() {
-            notice_cb(self.player_ids[idx].as_str(), &msg);
-        }
-        // Advance to wait for the next player action.
-        self.process_agents(notice_cb)?;
-        Ok(())
-    }
-
-    fn process_action<F: FnMut(&str, &str)>(
-        &mut self,
-        action: &str,
-        mut notice_cb: F,
-    ) -> Result<()> {
-        if self.game_over {
-            return Err("Game is over".into());
-        }
-        let action: TurnAction = serde_json::from_str(action)?;
-        self.do_action(action, &mut notice_cb)?;
-        // Advance to wait for the next player action.
-        self.process_agents(&mut notice_cb)?;
-        Ok(())
     }
 
     fn current_player_id(&self) -> &str {
