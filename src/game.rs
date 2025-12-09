@@ -290,6 +290,9 @@ impl GameState {
         }
         available_stocks
     }
+    pub fn market_shares(&self, chain_index: usize) -> usize {
+        self.board.stock_market[chain_index]
+    }
     pub fn stock_price(&self, chain_index: usize) -> usize {
         chain_stock_price(chain_index, self.board.chain_sizes[chain_index])
     }

@@ -1,5 +1,5 @@
 use rand::Rng;
-use rand::seq::IndexedRandom;
+use rand::seq::{IndexedRandom, IteratorRandom};
 
 use crate::game::{GameState, MAX_NUM_CHAINS, TurnAction, TurnPhase};
 
@@ -35,12 +35,23 @@ impl Agent for RandomAgent {
                 TurnAction::PickWinningChain(*chain_idx)
             }
             TurnPhase::DistributeBonuses(_, _, _) => TurnAction::AcceptBonus,
-            TurnPhase::ResolveMerger(_winner_idx, loser_inds, player_idx) => {
+            TurnPhase::ResolveMerger(winner_idx, loser_inds, player_idx) => {
                 let loser_idx = loser_inds[0];
                 let loser_shares = game.players[*player_idx].stocks[loser_idx];
-                // TODO: Enable trading shares as well as selling them.
-                let num_sold = rng.random_range(0..=loser_shares);
-                TurnAction::ResolveMerger(num_sold, 0)
+
+                // Calculate the maximum number of shares we can trade.
+                let available_winner_shares = game.market_shares(*winner_idx);
+                // We can trade 2 loser shares for 1 winner share.
+                // So the number of loser shares traded must be even.
+                // We are limited by the number of loser shares we have and the number of winner shares available.
+                let max_trade_shares = (loser_shares.min(available_winner_shares * 2) / 2) * 2;
+
+                let num_traded = (0..=max_trade_shares)
+                    .step_by(2)
+                    .choose(&mut rng)
+                    .unwrap_or(0);
+                let num_sold = rng.random_range(0..=(loser_shares - num_traded));
+                TurnAction::ResolveMerger(num_sold, num_traded)
             }
             TurnPhase::BuyStock(buyable_amounts) => {
                 let my_cash = game.players[game.turn_state.player].cash;
