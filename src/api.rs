@@ -1,4 +1,6 @@
-use blau_api::{DynSafeGameAPI, GameAPI, PlayerInfo, Result};
+use std::ops::RangeInclusive;
+
+use blau_api::{GameAPI, PlayerInfo, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -85,10 +87,10 @@ impl AcquireAPI {
         };
         Ok(serde_json::to_string(&data)?)
     }
-    fn do_action<F: FnMut(&str, &str)>(
+    fn do_action(
         &mut self,
         action: TurnAction,
-        mut notice_cb: F,
+        notice_cb: &mut dyn FnMut(&str, &str),
     ) -> Result<()> {
         self.actions.push((self.curr_player_idx(), action.clone()));
         self.game_over = self.state.take_turn(action)?;
@@ -117,18 +119,25 @@ impl AcquireAPI {
             },
         )
     }
-    fn process_agents<F: FnMut(&str, &str)>(&mut self, mut notice_cb: F) -> Result<()> {
+    fn process_agents(&mut self, notice_cb: &mut dyn FnMut(&str, &str)) -> Result<()> {
         while !self.game_over
             && let Some(ai) = &self.agents[self.curr_player_idx()]
         {
             let action = ai.choose_action(&self.state);
-            self.do_action(action, &mut notice_cb)?;
+            self.do_action(action, notice_cb)?;
         }
         Ok(())
     }
 }
 impl GameAPI for AcquireAPI {
+    fn player_count_range() -> RangeInclusive<usize> {
+        2..=6
+    }
+
     fn init(players: &[PlayerInfo], _params: Option<&str>) -> Result<Self> {
+        if !Self::player_count_range().contains(&players.len()) {
+            return Err(format!("Invalid number of players: {}", players.len()).into());
+        }
         let chain_names: [String; game::MAX_NUM_CHAINS] = [
             "Fairview".into(),
             "Majestic".into(),
@@ -141,10 +150,7 @@ impl GameAPI for AcquireAPI {
         let mut rng = rand::rng();
         let state = GameState::new(players.len(), &mut rng, chain_names);
         let player_ids = players.iter().map(|p| p.id.clone()).collect();
-        let agents = players
-            .iter()
-            .map(|p| p.level.map(|lvl| create_agent(1 + lvl as usize)))
-            .collect();
+        let agents = players.iter().map(|p| p.level.map(create_agent)).collect();
         let initial_scores = (0..players.len()).map(|i| state.player_value(i)).collect();
         Ok(Self {
             state,
@@ -156,12 +162,12 @@ impl GameAPI for AcquireAPI {
         })
     }
 
-    fn restore(player_info: &[PlayerInfo], final_state: &str) -> Result<Self> {
+    fn restore(player_ids: &[String], final_state: &str) -> Result<Self> {
         let fs: FinalState = serde_json::from_str(final_state)?;
         let state = GameState::from_parts(fs.board, fs.players, fs.turn, vec![]);
         Ok(Self {
             state,
-            player_ids: player_info.iter().map(|p| p.id.clone()).collect(),
+            player_ids: player_ids.to_vec(),
             agents: vec![],
             round_scores: fs.round_scores,
             actions: vec![],
@@ -169,7 +175,7 @@ impl GameAPI for AcquireAPI {
         })
     }
 
-    fn start<F: FnMut(&str, &str)>(&mut self, game_id: i64, mut notice_cb: F) -> Result<()> {
+    fn start(&mut self, game_id: i64, notice_cb: &mut dyn FnMut(&str, &str)) -> Result<()> {
         let msg = format!(r#"{{"action": "start", "game_id": {game_id}}}"#);
         for idx in self.human_player_idxs() {
             notice_cb(self.player_ids[idx].as_str(), &msg);
@@ -179,22 +185,21 @@ impl GameAPI for AcquireAPI {
         Ok(())
     }
 
-    fn process_action<F: FnMut(&str, &str)>(
+    fn process_action(
         &mut self,
         action: &str,
-        mut notice_cb: F,
+        notice_cb: &mut dyn FnMut(&str, &str),
     ) -> Result<()> {
         if self.game_over {
             return Err("Game is over".into());
         }
         let action: TurnAction = serde_json::from_str(action)?;
-        self.do_action(action, &mut notice_cb)?;
+        self.do_action(action, notice_cb)?;
         // Advance to wait for the next player action.
-        self.process_agents(&mut notice_cb)?;
+        self.process_agents(notice_cb)?;
         Ok(())
     }
-}
-impl DynSafeGameAPI for AcquireAPI {
+
     fn is_game_over(&self) -> bool {
         self.game_over
     }
@@ -234,14 +239,11 @@ impl DynSafeGameAPI for AcquireAPI {
 
 #[test]
 fn exercise_api() {
-    let players = vec![
-        PlayerInfo::human("foo".into()),
-        PlayerInfo::ai("bot".into(), 1),
-    ];
+    let players = vec![PlayerInfo::human("foo"), PlayerInfo::ai("bot", 1, 5)];
     let mut game: AcquireAPI =
         GameAPI::init(&players, Some(r#"{"named_layout": "first"}"#)).unwrap();
     let mut num_notices = 0;
-    game.start(1234, |id, msg| {
+    game.start(1234, &mut |id, msg| {
         assert_eq!(id, "foo");
         if num_notices == 0 {
             assert_eq!(msg, "{\"action\": \"start\", \"game_id\": 1234}");
@@ -256,7 +258,7 @@ fn exercise_api() {
     assert!(view_json.starts_with("{"));
 
     num_notices = 0;
-    game.process_action(r#"{"PlaceTile": 0}"#, |id, msg| {
+    game.process_action(r#"{"PlaceTile": 0}"#, &mut |id, msg| {
         assert_eq!(id, "foo");
         assert!(msg.starts_with("{"));
         num_notices += 1;

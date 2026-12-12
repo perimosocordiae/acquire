@@ -1,3 +1,4 @@
+use blau_api::AiLevel;
 use rand::Rng;
 use rand::seq::{IndexedRandom, IteratorRandom};
 
@@ -7,7 +8,11 @@ pub trait Agent {
     fn choose_action(&self, game: &GameState) -> TurnAction;
 }
 
-pub fn create_agent(difficulty: usize) -> Box<dyn Agent + Send> {
+pub fn create_agent(level: AiLevel) -> Box<dyn Agent + Send> {
+    create_agent_by_index(level.to_index(2))
+}
+
+pub fn create_agent_by_index(difficulty: usize) -> Box<dyn Agent + Send> {
     match difficulty {
         // Random (valid) actions.
         0 => Box::<RandomAgent>::default(),
@@ -136,7 +141,7 @@ mod tests {
     #[test]
     fn test_random_agent() {
         let mut game = make_game();
-        let ai = create_agent(0);
+        let ai = create_agent_by_index(0);
         let action = ai.choose_action(&game);
         assert!(matches!(action, TurnAction::PlaceTile(_)), "{:?}", action);
         assert_eq!(game.take_turn(action), Ok(false));
@@ -145,7 +150,7 @@ mod tests {
     #[test]
     fn smoke_full_game() {
         let mut game = make_game();
-        let ai = create_agent(0);
+        let ai = create_agent_by_index(0);
         loop {
             let action = ai.choose_action(&game);
             if game.take_turn(action).unwrap() {

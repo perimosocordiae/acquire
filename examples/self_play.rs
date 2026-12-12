@@ -31,7 +31,7 @@ fn main() {
         let agents = args
             .agents
             .iter()
-            .map(|&i| agent::create_agent(i))
+            .map(|&i| agent::create_agent_by_index(i))
             .collect::<Vec<_>>();
         loop {
             let ai = &agents[player_idx(&game)];
