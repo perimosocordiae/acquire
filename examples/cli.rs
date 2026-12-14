@@ -21,6 +21,7 @@ fn main() {
         match handle_turn(&mut game, &mut input) {
             Ok(Some(action)) => match game.take_turn(action) {
                 Ok(true) => {
+                    print!("\n{}", game);
                     println!("Game over!");
                     break;
                 }
@@ -81,7 +82,7 @@ fn handle_turn(
         }
         TurnPhase::DistributeBonuses(_, chains, bonus_cash) => {
             println!(
-                "Merging chain {} awards bonus cash: {:?}",
+                "Chain {} awards bonus cash: {:?}",
                 chain_name(chains[0]),
                 bonus_cash
             );
@@ -107,7 +108,9 @@ fn handle_turn(
             return Ok(None);
         }
     }
-    std::io::stdin().read_line(input)?;
+    if std::io::stdin().read_line(input)? == 0 {
+        return Ok(None);
+    }
     if input.trim() == "q" {
         return Ok(None);
     }
@@ -130,19 +133,30 @@ fn handle_turn(
         }
         TurnPhase::DistributeBonuses(_, _, _) => TurnAction::AcceptBonus,
         TurnPhase::ResolveMerger(_, _, _) => {
+            let trimmed = input.trim();
             let mut sell_trade = [0, 0];
-            for (i, s) in input.trim().split(',').enumerate() {
-                sell_trade[i] = s.parse::<usize>()?;
+            if !trimmed.is_empty() {
+                let parts: Vec<&str> = trimmed.split(',').collect();
+                if parts.len() > 2 {
+                    return Err("Expected 'sell,trade' (at most 2 values)".into());
+                }
+                for (i, s) in parts.into_iter().enumerate() {
+                    sell_trade[i] = s.trim().parse::<usize>()?;
+                }
             }
             TurnAction::ResolveMerger(sell_trade[0], sell_trade[1])
         }
         TurnPhase::BuyStock(_) => {
             let mut buy_order = [0; MAX_NUM_CHAINS];
             for s in input.trim().split(',') {
+                let s = s.trim();
                 if s.is_empty() {
                     continue;
                 }
                 let idx = s.parse::<usize>()?;
+                if idx >= MAX_NUM_CHAINS {
+                    return Err(format!("Invalid chain index: {}", idx).into());
+                }
                 buy_order[idx] += 1;
             }
             TurnAction::BuyStock(buy_order)

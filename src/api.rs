@@ -92,14 +92,16 @@ impl AcquireAPI {
         action: TurnAction,
         notice_cb: &mut dyn FnMut(&str, &str),
     ) -> Result<()> {
-        self.actions.push((self.curr_player_idx(), action.clone()));
-        self.game_over = self.state.take_turn(action)?;
-        // If this was the end of the round, record scores.
-        if let TurnState {
-            player: 0,
-            phase: TurnPhase::PlaceTile(_),
-        } = self.state.turn_state
-        {
+        let acting_player = self.curr_player_idx();
+        let prev_turn_player = self.state.turn_state.player;
+        let game_over = self.state.take_turn(action.clone())?;
+        self.actions.push((acting_player, action));
+        self.game_over = game_over;
+        // Record scores at the start of each new round (player 0's turn)
+        // and when the game finishes.
+        let wrapped_to_player_zero =
+            !self.game_over && prev_turn_player != 0 && self.state.turn_state.player == 0;
+        if wrapped_to_player_zero || self.game_over {
             self.round_scores.push(
                 (0..self.player_ids.len())
                     .map(|i| self.state.player_value(i))
@@ -266,4 +268,77 @@ fn exercise_api() {
     .unwrap();
     // At least one notice should have been sent, maybe more if the bot played.
     assert!(num_notices > 0);
+}
+
+#[test]
+fn rejected_action_not_recorded_in_history() {
+    let players = vec![PlayerInfo::human("p0"), PlayerInfo::human("p1")];
+    let mut game: AcquireAPI = GameAPI::init(&players, None).unwrap();
+    game.start(1, &mut |_, _| {}).unwrap();
+
+    // Send an out-of-range tile index; must fail without adding to action history.
+    let err = game.process_action(r#"{"PlaceTile": 99}"#, &mut |_, _| {});
+    assert!(err.is_err());
+    assert!(game.actions.is_empty());
+}
+
+#[test]
+fn round_scores_recorded_on_round_wrap_and_game_over() {
+    let players = vec![PlayerInfo::ai("b0", 0, 1), PlayerInfo::ai("b1", 0, 1)];
+    let mut game: AcquireAPI = GameAPI::init(&players, None).unwrap();
+    game.start(1, &mut |_, _| {}).unwrap();
+    assert!(game.is_game_over());
+
+    let fs_json = game.final_state().unwrap();
+    let fs: FinalState = serde_json::from_str(&fs_json).unwrap();
+    let final_scores: Vec<usize> = game.player_scores().into_iter().map(|s| s as usize).collect();
+    assert!(fs.round_scores.len() >= 2);
+    assert_eq!(fs.round_scores.last().unwrap(), &final_scores);
+}
+
+#[test]
+fn round_scores_recorded_when_player_zero_skips_place_tile() {
+    // Construct a state where player 1 finishes BuyStock and player 0 has
+    // only TemporarilyUnplayable tiles (so player 0 enters BuyStock directly).
+    let players = vec![PlayerInfo::human("p0"), PlayerInfo::human("p1")];
+    let mut game: AcquireAPI = GameAPI::init(&players, None).unwrap();
+
+    // Put lone hotels at (0,0), (0,4), (0,8) and mark all 7 chains active (size 2).
+    let mut board_json: serde_json::Value = serde_json::to_value(&game.state.board).unwrap();
+    let mut grid = vec![vec![0u8; 12]; 9];
+    grid[0][0] = 1; // Hotel
+    grid[0][4] = 1; // Hotel
+    grid[0][8] = 1; // Hotel
+    board_json["grid"] = serde_json::json!(grid);
+    board_json["chain_sizes"] = serde_json::json!([2, 2, 2, 2, 2, 2, 2]);
+    let board: BoardState = serde_json::from_value(board_json).unwrap();
+
+    let p0: Player = serde_json::from_value(serde_json::json!({
+        "cash": 6000,
+        "stocks": [0, 0, 0, 0, 0, 0, 0],
+        "tiles": [[0, 1], [1, 0], [0, 3], [0, 5], [1, 4], [0, 7]]
+    }))
+    .unwrap();
+    let p1: Player = serde_json::from_value(serde_json::json!({
+        "cash": 6000,
+        "stocks": [0, 0, 0, 0, 0, 0, 0],
+        "tiles": [[8, 11]]
+    }))
+    .unwrap();
+
+    game.state = GameState::from_parts(
+        board,
+        vec![p0, p1],
+        TurnState {
+            player: 1,
+            phase: TurnPhase::BuyStock([25; game::MAX_NUM_CHAINS]),
+        },
+        vec![],
+    );
+    let before = game.round_scores.len();
+    game.process_action(r#"{"BuyStock": [0,0,0,0,0,0,0]}"#, &mut |_, _| {})
+        .unwrap();
+    assert_eq!(game.state.turn_state.player, 0);
+    assert!(matches!(game.state.turn_state.phase, TurnPhase::BuyStock(_)));
+    assert_eq!(game.round_scores.len(), before + 1);
 }

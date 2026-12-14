@@ -64,23 +64,23 @@ impl Agent for RandomAgent {
                 let mut buyable_shares = Vec::new();
                 for (i, &amount) in buyable_amounts.iter().enumerate() {
                     let price = game.stock_price(i);
-                    if amount > 0 && price < my_cash {
+                    if amount > 0 && price <= my_cash {
                         let max_shares = (my_cash / price).min(3).min(amount);
                         for _ in 0..max_shares {
                             buyable_shares.push(i);
                         }
                     }
                 }
-                // Pick up to 3 random buyable shares and buy them, unless we
-                // run out of cash first.
+                // Pick up to 3 random buyable shares and buy them, skipping any
+                // that exceed remaining cash.
                 let mut buy_order = [0; MAX_NUM_CHAINS];
                 let mut buy_price = 0;
                 for &chain_idx in buyable_shares.choose_multiple(&mut rng, 3) {
-                    buy_price += game.stock_price(chain_idx);
-                    if buy_price > my_cash {
-                        break;
+                    let price = game.stock_price(chain_idx);
+                    if buy_price + price <= my_cash {
+                        buy_price += price;
+                        buy_order[chain_idx] += 1;
                     }
-                    buy_order[chain_idx] += 1;
                 }
                 TurnAction::BuyStock(buy_order)
             }
@@ -160,5 +160,43 @@ mod tests {
         // Check that asking for an action at the end of game is valid.
         let action = ai.choose_action(&game);
         assert!(matches!(action, TurnAction::PlaceTile(0)), "{:?}", action);
+    }
+
+    #[test]
+    fn random_agent_buys_with_exact_cash_and_skips_unaffordable() {
+        let mut game = make_game();
+        // Set up a board where chain 0 costs $200 (size 2), chain 2 costs $400 (size 3),
+        // and chain 3 costs $400 (size 3).
+        // Create chain 0 via two adjacent tiles and verify with exact cash = $200.
+        game.players[0].cash = 200;
+        game.turn_state.player = 0;
+        let mut board_json: serde_json::Value = serde_json::to_value(&game.board).unwrap();
+        board_json["chain_sizes"] = serde_json::json!([2, 0, 0, 0, 0, 0, 0]);
+        game.board = serde_json::from_value(board_json).unwrap();
+        game.turn_state.phase = TurnPhase::BuyStock([1, 0, 0, 0, 0, 0, 0]);
+
+        let ai = create_agent_by_index(0);
+        let action = ai.choose_action(&game);
+        assert!(
+            matches!(action, TurnAction::BuyStock([1, 0, 0, 0, 0, 0, 0])),
+            "Expected agent to buy 1 share with exact cash, got {action:?}"
+        );
+
+        // Cash = $600; 1 share each of chains costing $200, $400, $400.
+        // Regardless of shuffle order, agent should always buy 2 shares ($400 + $200).
+        game.players[0].cash = 600;
+        let mut board_json: serde_json::Value = serde_json::to_value(&game.board).unwrap();
+        board_json["chain_sizes"] = serde_json::json!([2, 0, 3, 3, 0, 0, 0]);
+        game.board = serde_json::from_value(board_json).unwrap();
+        game.turn_state.phase = TurnPhase::BuyStock([1, 0, 1, 1, 0, 0, 0]);
+
+        for _ in 0..30 {
+            let action = ai.choose_action(&game);
+            let TurnAction::BuyStock(order) = action else {
+                panic!("Expected BuyStock, got {action:?}");
+            };
+            assert_eq!(order.iter().sum::<usize>(), 2, "order={order:?}");
+            assert_eq!(order[0], 1, "order={order:?}");
+        }
     }
 }

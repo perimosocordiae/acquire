@@ -8,6 +8,7 @@ const GRID_HEIGHT: usize = 9;
 pub const MAX_NUM_CHAINS: usize = 7;
 const STOCKS_PER_CHAIN: usize = 25;
 const BUY_LIMIT: usize = 3;
+const HAND_SIZE: usize = 6;
 const SAFE_CHAIN_SIZE: usize = 11;
 const DUMMY_CHAIN_INDEX: usize = 999;
 
@@ -86,7 +87,6 @@ impl GridCell {
             4 => GridCell::Chain4,
             5 => GridCell::Chain5,
             6 => GridCell::Chain6,
-            DUMMY_CHAIN_INDEX => GridCell::Dummy,
             _ => panic!("Invalid chain index"),
         }
     }
@@ -99,7 +99,6 @@ impl GridCell {
             GridCell::Chain4 => Some(4),
             GridCell::Chain5 => Some(5),
             GridCell::Chain6 => Some(6),
-            GridCell::Dummy => Some(DUMMY_CHAIN_INDEX),
             _ => None,
         }
     }
@@ -190,6 +189,38 @@ impl BoardState {
     pub fn num_neighbors(&self, tile: Tile) -> usize {
         grid_neighbors(tile, &self.grid).len()
     }
+    fn tile_playability(&self, tile: Tile) -> TilePlayability {
+        // A tile cannot be played if it would merge two or more safe chains,
+        // or if it would create an 8th chain.
+        let neighbors = grid_neighbors(tile, &self.grid);
+        if neighbors.is_empty() {
+            return TilePlayability::Playable;
+        }
+        let mut neighbor_chains = neighbors
+            .iter()
+            .filter_map(|(_, cell)| cell.to_chain_index())
+            .collect::<Vec<usize>>();
+        // Check for new chain creation.
+        if neighbor_chains.is_empty() {
+            return if self.chain_sizes.contains(&0) {
+                TilePlayability::Playable
+            } else {
+                TilePlayability::TemporarilyUnplayable
+            };
+        }
+        // Check for safe neighbor chains.
+        neighbor_chains.sort_unstable();
+        neighbor_chains.dedup();
+        let num_safe_neighbors = neighbor_chains
+            .into_iter()
+            .filter(|&i| self.chain_sizes[i] >= SAFE_CHAIN_SIZE)
+            .count();
+        if num_safe_neighbors <= 1 {
+            TilePlayability::Playable
+        } else {
+            TilePlayability::PermanentlyUnplayable
+        }
+    }
 }
 
 pub struct GameState {
@@ -219,7 +250,12 @@ impl GameState {
             .collect::<Vec<Tile>>();
         unclaimed_tiles.shuffle(rng);
         let players = (0..num_players)
-            .map(|_| Player::new(6000, unclaimed_tiles.split_off(unclaimed_tiles.len() - 6)))
+            .map(|_| {
+                Player::new(
+                    6000,
+                    unclaimed_tiles.split_off(unclaimed_tiles.len() - HAND_SIZE),
+                )
+            })
             .collect();
         let mut grid = [[GridCell::Empty; GRID_WIDTH]; GRID_HEIGHT];
         // Add random non-adjacent tiles to the grid.
@@ -235,7 +271,10 @@ impl GameState {
                     tmp_tiles.push(tile);
                 }
             }
-            unclaimed_tiles.append(&mut tmp_tiles);
+            if !tmp_tiles.is_empty() {
+                unclaimed_tiles.append(&mut tmp_tiles);
+                unclaimed_tiles.shuffle(rng);
+            }
         }
         let board = BoardState {
             grid,
@@ -245,7 +284,7 @@ impl GameState {
         };
         let turn_state = TurnState {
             player: rng.random_range(0..num_players),
-            phase: TurnPhase::PlaceTile((0..6).collect()),
+            phase: TurnPhase::PlaceTile((0..HAND_SIZE).collect()),
         };
         Self {
             board,
@@ -306,36 +345,7 @@ impl GameState {
         value
     }
     fn tile_playability(&self, tile: Tile) -> TilePlayability {
-        // A tile cannot be played if it would merge two or more safe chains,
-        // or if it would create an 8th chain.
-        let neighbors = grid_neighbors(tile, &self.board.grid);
-        if neighbors.is_empty() {
-            return TilePlayability::Playable;
-        }
-        let mut neighbor_chains = neighbors
-            .iter()
-            .filter_map(|(_, cell)| cell.to_chain_index())
-            .collect::<Vec<usize>>();
-        // Check for new chain creation.
-        if neighbor_chains.is_empty() {
-            return if self.board.chain_sizes.contains(&0) {
-                TilePlayability::Playable
-            } else {
-                TilePlayability::TemporarilyUnplayable
-            };
-        }
-        // Check for safe neighbor chains.
-        neighbor_chains.sort_unstable();
-        neighbor_chains.dedup();
-        let num_safe_neighbors = neighbor_chains
-            .into_iter()
-            .filter(|&i| self.board.chain_sizes[i] >= SAFE_CHAIN_SIZE)
-            .count();
-        if num_safe_neighbors <= 1 {
-            TilePlayability::Playable
-        } else {
-            TilePlayability::PermanentlyUnplayable
-        }
+        self.board.tile_playability(tile)
     }
     fn place_tile(&mut self, idx: usize) -> Result<(), String> {
         if let TurnPhase::PlaceTile(valid_indices) = &self.turn_state.phase {
@@ -351,12 +361,7 @@ impl GameState {
         if neighbors.is_empty() {
             // Just a single hotel.
             self.board.grid[tile.0][tile.1] = GridCell::Hotel;
-            let available_stocks = self.available_stocks();
-            if available_stocks.iter().any(|&x| x > 0) {
-                self.turn_state.phase = TurnPhase::BuyStock(available_stocks);
-            } else {
-                self.next_player();
-            }
+            self.enter_buy_phase_or_next_player();
             return Ok(());
         }
         // Find neighboring tiles that are part of a chain.
@@ -391,7 +396,7 @@ impl GameState {
                         self.board.chain_sizes[chain_index] += 1;
                     }
                 }
-                self.turn_state.phase = TurnPhase::BuyStock(self.available_stocks());
+                self.enter_buy_phase_or_next_player();
             }
             // Merging 2+ chains.
             _ => {
@@ -439,7 +444,7 @@ impl GameState {
                 self.board.stock_market[chain_index] -= 1;
                 self.players[self.turn_state.player].stocks[chain_index] += 1;
             }
-            self.turn_state.phase = TurnPhase::BuyStock(self.available_stocks());
+            self.enter_buy_phase_or_next_player();
             Ok(())
         } else {
             Err(format!("Wrong phase: {:?}", self.turn_state.phase))
@@ -528,7 +533,12 @@ impl GameState {
             let loser_index = loser_chains[0];
             let loser_price = self.stock_price(loser_index);
 
-            let num_not_kept = sell_amount + trade_amount;
+            if !trade_amount.is_multiple_of(2) {
+                return Err(format!("Trade amount must be even, got {}.", trade_amount));
+            }
+            let Some(num_not_kept) = sell_amount.checked_add(trade_amount) else {
+                return Err("Invalid sell/trade amount.".to_string());
+            };
             let num_traded = trade_amount / 2;
             // Validate that the selling player has enough stocks to sell / trade.
             let prev_stocks = self.players[*selling_player].stocks[loser_index];
@@ -568,7 +578,7 @@ impl GameState {
                     );
                 } else {
                     // All mergers are resolved, move on to the buy phase.
-                    self.turn_state.phase = TurnPhase::BuyStock(self.available_stocks());
+                    self.enter_buy_phase_or_next_player();
                 }
             } else {
                 // Let the next player resolve the merger.
@@ -582,11 +592,12 @@ impl GameState {
     }
     fn buy_stock(&mut self, buy_order: [usize; MAX_NUM_CHAINS]) -> Result<(), String> {
         if let TurnPhase::BuyStock(available) = &self.turn_state.phase {
-            if buy_order.iter().sum::<usize>() > BUY_LIMIT {
-                return Err(format!(
-                    "Too many stocks bought: {}",
-                    buy_order.iter().sum::<usize>()
-                ));
+            let total_bought = buy_order
+                .iter()
+                .try_fold(0usize, |acc, &n| acc.checked_add(n))
+                .ok_or_else(|| "Too many stocks bought".to_string())?;
+            if total_bought > BUY_LIMIT {
+                return Err(format!("Too many stocks bought: {}", total_bought));
             }
             for (chain_index, &num_stocks) in buy_order.iter().enumerate() {
                 if available[chain_index] < num_stocks {
@@ -620,17 +631,80 @@ impl GameState {
         self.next_player();
         Ok(())
     }
-    fn next_player(&mut self) {
-        // Draw a new tile. If it's permanently unplayable, keep drawing.
-        while let Some(tile) = self.unclaimed_tiles.pop() {
-            match self.tile_playability(tile) {
-                TilePlayability::PermanentlyUnplayable => {}
-                _ => {
-                    self.players[self.turn_state.player].tiles.push(tile);
-                    break;
-                }
+    fn enter_buy_phase_or_next_player(&mut self) {
+        let available_stocks = self.available_stocks();
+        if available_stocks.iter().any(|&x| x > 0) {
+            self.turn_state.phase = TurnPhase::BuyStock(available_stocks);
+        } else {
+            self.next_player();
+        }
+    }
+    fn replenish_hand(&mut self, player_idx: usize) {
+        self.players[player_idx].tiles.retain(|&tile| {
+            !matches!(
+                self.board.tile_playability(tile),
+                TilePlayability::PermanentlyUnplayable
+            )
+        });
+        while self.players[player_idx].tiles.len() < HAND_SIZE {
+            let Some(tile) = self.unclaimed_tiles.pop() else {
+                break;
+            };
+            if !matches!(
+                self.board.tile_playability(tile),
+                TilePlayability::PermanentlyUnplayable
+            ) {
+                self.players[player_idx].tiles.push(tile);
             }
         }
+    }
+    fn any_player_can_eventually_play(&self) -> bool {
+        if self.players.iter().any(|p| {
+            p.tiles
+                .iter()
+                .any(|&t| matches!(self.board.tile_playability(t), TilePlayability::Playable))
+        }) {
+            return true;
+        }
+        let unclaimed_has_playable = self
+            .unclaimed_tiles
+            .iter()
+            .any(|&t| matches!(self.board.tile_playability(t), TilePlayability::Playable));
+        if !unclaimed_has_playable {
+            return false;
+        }
+        self.players.iter().any(|p| {
+            p.tiles.len() < HAND_SIZE
+                || p.tiles.iter().any(|&t| {
+                    matches!(
+                        self.board.tile_playability(t),
+                        TilePlayability::PermanentlyUnplayable
+                    )
+                })
+        })
+    }
+    fn start_end_game(&mut self) {
+        let active_chains = self
+            .board
+            .chain_sizes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &size)| if size > 0 { Some(i) } else { None })
+            .collect::<Vec<usize>>();
+        if let Some(&idx) = active_chains.first() {
+            let bonus_cash = calculate_bonuses(idx, self.stock_price(idx), &self.players);
+            self.turn_state.phase =
+                TurnPhase::DistributeBonuses(DUMMY_CHAIN_INDEX, active_chains, bonus_cash);
+        } else {
+            let final_values = (0..self.players.len())
+                .map(|i| self.player_value(i))
+                .collect();
+            self.turn_state.phase = TurnPhase::GameOver(final_values);
+        }
+    }
+    fn next_player(&mut self) {
+        // Discard permanently unplayable tiles and replenish up to HAND_SIZE.
+        self.replenish_hand(self.turn_state.player);
 
         // Check for game over conditions.
         let chain_sizes = &self.board.chain_sizes;
@@ -641,22 +715,13 @@ impl GameState {
                     .iter()
                     .all(|&size| size >= SAFE_CHAIN_SIZE || size == 0));
         if is_game_over {
-            // Pay bonuses for each active chain.
-            let active_chains = chain_sizes
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &size)| if size > 0 { Some(i) } else { None })
-                .collect::<Vec<usize>>();
-            let idx = active_chains[0];
-            let bonus_cash =
-                calculate_bonuses(idx, chain_stock_price(idx, chain_sizes[idx]), &self.players);
-            self.turn_state.phase =
-                TurnPhase::DistributeBonuses(DUMMY_CHAIN_INDEX, active_chains, bonus_cash);
+            self.start_end_game();
             return;
         }
 
-        // Advance to the next player's turn.
+        // Advance to the next player's turn and refresh any dead tiles in their hand.
         self.turn_state.player = (self.turn_state.player + 1) % self.players.len();
+        self.replenish_hand(self.turn_state.player);
         let playable_tiles = self.players[self.turn_state.player]
             .tiles
             .iter()
@@ -667,7 +732,11 @@ impl GameState {
             })
             .collect::<Vec<usize>>();
         if playable_tiles.is_empty() {
-            self.turn_state.phase = TurnPhase::BuyStock(self.available_stocks());
+            if !self.any_player_can_eventually_play() {
+                self.start_end_game();
+                return;
+            }
+            self.enter_buy_phase_or_next_player();
         } else {
             self.turn_state.phase = TurnPhase::PlaceTile(playable_tiles);
         }
@@ -687,6 +756,10 @@ fn distribute_bonus(bonus: usize, receiving_players: &[usize], cash: &mut [usize
 
 // Given a stock and its price, calculate the bonuses to be awarded to players.
 fn calculate_bonuses(stock_index: usize, stock_price: usize, players: &[Player]) -> Vec<usize> {
+    let mut cash_gained = vec![0; players.len()];
+    if players.is_empty() {
+        return cash_gained;
+    }
     let majority_bonus = stock_price * 10;
     let second_bonus = majority_bonus / 2;
     // Sort players by how many of this stock they have.
@@ -698,12 +771,14 @@ fn calculate_bonuses(stock_index: usize, stock_price: usize, players: &[Player])
     holdings.sort_unstable();
     holdings.reverse();
     let max_held = holdings[0].0;
+    if max_held == 0 {
+        return cash_gained;
+    }
     let majority_players: Vec<usize> = holdings
         .iter()
         .filter(|(held, _)| *held == max_held)
         .map(|(_, i)| *i)
         .collect();
-    let mut cash_gained = vec![0; players.len()];
     if majority_players.len() > 1 {
         // Bonuses are summed in the case of a tie for first place.
         distribute_bonus(
@@ -714,7 +789,7 @@ fn calculate_bonuses(stock_index: usize, stock_price: usize, players: &[Player])
     } else {
         let majority_player = majority_players[0];
         cash_gained[majority_player] += majority_bonus;
-        let second_held = holdings[1].0;
+        let second_held = holdings.get(1).map_or(0, |&(held, _)| held);
         // If the majority holder is the only holder, give them
         // the second bonus as well.
         if second_held == 0 {
@@ -814,10 +889,8 @@ mod tests {
         for i in 0..MAX_NUM_CHAINS {
             assert_eq!(GridCell::from_chain_idx(i).to_chain_index(), Some(i));
         }
-        assert_eq!(
-            GridCell::from_chain_idx(GridCell::Dummy.to_chain_index().unwrap()),
-            GridCell::Dummy
-        );
+        assert_eq!(GridCell::Dummy.to_chain_index(), None);
+        assert_eq!(GridCell::Hotel.to_chain_index(), None);
         assert_eq!(GridCell::Empty.to_chain_index(), None);
     }
 
@@ -969,6 +1042,281 @@ mod tests {
                 (Tile(1, 1), GridCell::Hotel),
                 (Tile(3, 1), GridCell::Chain1),
             ]
+        );
+    }
+
+    fn default_chain_names() -> [String; MAX_NUM_CHAINS] {
+        [
+            "K".to_owned(),
+            "L".to_owned(),
+            "M".to_owned(),
+            "N".to_owned(),
+            "O".to_owned(),
+            "P".to_owned(),
+            "Q".to_owned(),
+        ]
+    }
+
+    #[test]
+    fn resolve_merger_rejects_odd_trade_and_overflow() {
+        let mut board = BoardState {
+            grid: [[GridCell::Empty; GRID_WIDTH]; GRID_HEIGHT],
+            chain_sizes: [5, 3, 0, 0, 0, 0, 0],
+            stock_market: [STOCKS_PER_CHAIN; MAX_NUM_CHAINS],
+            chain_names: default_chain_names(),
+        };
+        board.stock_market[1] -= 4;
+        let mut p0 = Player::new(6000, vec![]);
+        p0.stocks[1] = 4;
+        let p1 = Player::new(6000, vec![]);
+        let mut game = GameState::from_parts(
+            board,
+            vec![p0, p1],
+            TurnState {
+                player: 0,
+                phase: TurnPhase::ResolveMerger(0, vec![1], 0),
+            },
+            vec![],
+        );
+
+        // Odd trade amount must be rejected without mutating holdings.
+        assert!(game.take_turn(TurnAction::ResolveMerger(0, 3)).is_err());
+        assert_eq!(game.players[0].stocks[1], 4);
+        assert_eq!(game.players[0].stocks[0], 0);
+
+        // Overflowing sell + trade must be rejected cleanly.
+        assert!(
+            game.take_turn(TurnAction::ResolveMerger(usize::MAX, 2))
+                .is_err()
+        );
+        assert_eq!(game.players[0].stocks[1], 4);
+    }
+
+    #[test]
+    fn buy_stock_rejects_overflow() {
+        let board = BoardState {
+            grid: [[GridCell::Empty; GRID_WIDTH]; GRID_HEIGHT],
+            chain_sizes: [2, 2, 0, 0, 0, 0, 0],
+            stock_market: [STOCKS_PER_CHAIN; MAX_NUM_CHAINS],
+            chain_names: default_chain_names(),
+        };
+        let mut game = GameState::from_parts(
+            board,
+            vec![Player::new(6000, vec![]), Player::new(6000, vec![])],
+            TurnState {
+                player: 0,
+                phase: TurnPhase::BuyStock([STOCKS_PER_CHAIN, STOCKS_PER_CHAIN, 0, 0, 0, 0, 0]),
+            },
+            vec![],
+        );
+
+        assert!(
+            game.take_turn(TurnAction::BuyStock([usize::MAX, 1, 0, 0, 0, 0, 0]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn pay_bonuses_no_shareholders() {
+        let players = [Player::new(0, vec![]), Player::new(100, vec![])];
+        assert_eq!(calculate_bonuses(3, 300, &players), vec![0, 0]);
+        assert_eq!(calculate_bonuses(3, 300, &[]), Vec::<usize>::new());
+
+        let mut single = [Player::new(0, vec![])];
+        single[0].stocks[3] = 2;
+        assert_eq!(calculate_bonuses(3, 300, &single), vec![4500]);
+    }
+
+    #[test]
+    fn skipping_place_tile_does_not_grow_hand_past_limit() {
+        // All 7 chains active (none safe), so tiles adjacent only to lone hotels
+        // are TemporarilyUnplayable.
+        let mut grid = [[GridCell::Empty; GRID_WIDTH]; GRID_HEIGHT];
+        grid[0][0] = GridCell::Hotel;
+        grid[0][4] = GridCell::Hotel;
+        grid[0][8] = GridCell::Hotel;
+        let board = BoardState {
+            grid,
+            chain_sizes: [2, 2, 2, 2, 2, 2, 2],
+            stock_market: [STOCKS_PER_CHAIN; MAX_NUM_CHAINS],
+            chain_names: default_chain_names(),
+        };
+        // Player 0 has 6 TemporarilyUnplayable tiles; Player 1 has a playable tile.
+        let p0_tiles = vec![
+            Tile(0, 1),
+            Tile(1, 0),
+            Tile(0, 3),
+            Tile(0, 5),
+            Tile(1, 4),
+            Tile(0, 7),
+        ];
+        let p1_tiles = vec![Tile(8, 11)];
+        let mut game = GameState::from_parts(
+            board,
+            vec![Player::new(6000, p0_tiles), Player::new(6000, p1_tiles)],
+            TurnState {
+                player: 0,
+                phase: TurnPhase::BuyStock([STOCKS_PER_CHAIN; MAX_NUM_CHAINS]),
+            },
+            vec![Tile(8, 0), Tile(8, 2)],
+        );
+
+        assert_eq!(
+            game.take_turn(TurnAction::BuyStock([0; MAX_NUM_CHAINS])),
+            Ok(false)
+        );
+        assert_eq!(game.players[0].tiles.len(), HAND_SIZE);
+        assert_eq!(game.turn_state.player, 1);
+    }
+
+    #[test]
+    fn permanently_unplayable_tiles_in_hand_are_replaced() {
+        let mut grid = [[GridCell::Empty; GRID_WIDTH]; GRID_HEIGHT];
+        // Safe chain 0 at (0,0) and safe chain 1 at (0,2) -> (0,1) is PermanentlyUnplayable.
+        grid[0][0] = GridCell::Chain0;
+        grid[0][2] = GridCell::Chain1;
+        let board = BoardState {
+            grid,
+            chain_sizes: [SAFE_CHAIN_SIZE, SAFE_CHAIN_SIZE, 2, 0, 0, 0, 0],
+            stock_market: [STOCKS_PER_CHAIN; MAX_NUM_CHAINS],
+            chain_names: default_chain_names(),
+        };
+        let p0 = Player::new(
+            6000,
+            vec![
+                Tile(5, 5),
+                Tile(5, 6),
+                Tile(5, 7),
+                Tile(5, 8),
+                Tile(5, 9),
+                Tile(5, 10),
+            ],
+        );
+        let p1 = Player::new(6000, vec![Tile(0, 1)]);
+        let mut game = GameState::from_parts(
+            board,
+            vec![p0, p1],
+            TurnState {
+                player: 0,
+                phase: TurnPhase::BuyStock([
+                    STOCKS_PER_CHAIN,
+                    STOCKS_PER_CHAIN,
+                    STOCKS_PER_CHAIN,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]),
+            },
+            vec![Tile(7, 7)],
+        );
+
+        assert_eq!(
+            game.take_turn(TurnAction::BuyStock([0; MAX_NUM_CHAINS])),
+            Ok(false)
+        );
+        // Player 1's dead tile (0,1) was discarded and replaced by (7,7).
+        assert_eq!(game.turn_state.player, 1);
+        assert!(matches!(game.turn_state.phase, TurnPhase::PlaceTile(ref v) if v == &[0]));
+        assert_eq!(game.players[1].tiles, vec![Tile(7, 7)]);
+    }
+
+    #[test]
+    fn stalemate_ends_game_cleanly() {
+        let mut grid = [[GridCell::Empty; GRID_WIDTH]; GRID_HEIGHT];
+        grid[0][0] = GridCell::Chain0;
+        grid[0][2] = GridCell::Chain1;
+        // Chain 2 is unsafe (size 2), so normal game-over is false,
+        // yet no player has playable tiles and unclaimed_tiles is empty.
+        let board = BoardState {
+            grid,
+            chain_sizes: [SAFE_CHAIN_SIZE, SAFE_CHAIN_SIZE, 2, 0, 0, 0, 0],
+            stock_market: [STOCKS_PER_CHAIN; MAX_NUM_CHAINS],
+            chain_names: default_chain_names(),
+        };
+        let mut p0 = Player::new(6000, vec![Tile(0, 1)]);
+        p0.stocks[0] = 1;
+        let p1 = Player::new(6000, vec![]);
+        let mut game = GameState::from_parts(
+            board,
+            vec![p0, p1],
+            TurnState {
+                player: 0,
+                phase: TurnPhase::BuyStock([
+                    STOCKS_PER_CHAIN,
+                    STOCKS_PER_CHAIN,
+                    STOCKS_PER_CHAIN,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]),
+            },
+            vec![],
+        );
+
+        assert_eq!(
+            game.take_turn(TurnAction::BuyStock([0; MAX_NUM_CHAINS])),
+            Ok(false)
+        );
+        assert!(matches!(
+            game.turn_state.phase,
+            TurnPhase::DistributeBonuses(DUMMY_CHAIN_INDEX, _, _)
+        ));
+        // Accepting bonuses for all 3 active chains finishes the game.
+        assert_eq!(game.take_turn(TurnAction::AcceptBonus), Ok(false));
+        assert_eq!(game.take_turn(TurnAction::AcceptBonus), Ok(false));
+        assert_eq!(game.take_turn(TurnAction::AcceptBonus), Ok(true));
+        assert!(matches!(game.turn_state.phase, TurnPhase::GameOver(_)));
+    }
+
+    #[test]
+    fn empty_market_skips_buy_stock_phase() {
+        let mut grid = [[GridCell::Empty; GRID_WIDTH]; GRID_HEIGHT];
+        grid[0][0] = GridCell::Chain0;
+        grid[0][1] = GridCell::Chain0;
+        let board = BoardState {
+            grid,
+            chain_sizes: [2, 0, 0, 0, 0, 0, 0],
+            stock_market: [0, 25, 25, 25, 25, 25, 25],
+            chain_names: default_chain_names(),
+        };
+        let mut game = GameState::from_parts(
+            board,
+            vec![
+                Player::new(6000, vec![Tile(0, 2)]),
+                Player::new(6000, vec![Tile(5, 5)]),
+            ],
+            TurnState {
+                player: 0,
+                phase: TurnPhase::PlaceTile(vec![0]),
+            },
+            vec![Tile(8, 8)],
+        );
+
+        assert_eq!(game.take_turn(TurnAction::PlaceTile(0)), Ok(false));
+        assert_eq!(game.turn_state.player, 1);
+        assert!(matches!(game.turn_state.phase, TurnPhase::PlaceTile(_)));
+    }
+
+    #[test]
+    fn initial_draw_pile_not_biased_toward_adjacent_hotels() {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let mut adjacent_top_count = 0;
+        let trials = 500;
+        for _ in 0..trials {
+            let game = GameState::new(6, &mut rng, default_chain_names());
+            let top_tile = *game.unclaimed_tiles.last().unwrap();
+            if game.board.num_neighbors(top_tile) > 0 {
+                adjacent_top_count += 1;
+            }
+        }
+        // Unbiased probability with 6 hotels on a 9x12 board is ~20-30%.
+        // Before reshuffling rejected tiles, it was ~70%+.
+        assert!(
+            adjacent_top_count < trials / 2,
+            "Top drawn tile was adjacent to an initial hotel {adjacent_top_count}/{trials} times"
         );
     }
 }
