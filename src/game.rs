@@ -11,7 +11,7 @@ pub const MAX_NUM_CHAINS: usize = 7;
 const STOCKS_PER_CHAIN: usize = 25;
 pub(crate) const BUY_LIMIT: usize = 3;
 const HAND_SIZE: usize = 6;
-const SAFE_CHAIN_SIZE: usize = 11;
+pub(crate) const SAFE_CHAIN_SIZE: usize = 11;
 const DUMMY_CHAIN_INDEX: usize = 999;
 
 // Contains (row, col) indices.
@@ -155,6 +155,24 @@ enum TilePlayability {
     PermanentlyUnplayable,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TileEffect {
+    LoneHotel,
+    CreateChain {
+        initial_size: usize,
+    },
+    GrowChain {
+        chain: usize,
+        added: usize,
+        new_size: usize,
+    },
+    MergeChains {
+        winners: Vec<usize>,
+        chains: Vec<usize>,
+        added_hotels: usize,
+    },
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct BoardState {
     grid: [[GridCell; GRID_WIDTH]; GRID_HEIGHT],
@@ -190,6 +208,58 @@ impl std::fmt::Display for BoardState {
 impl BoardState {
     pub fn num_neighbors(&self, tile: Tile) -> usize {
         grid_neighbors(tile, &self.grid).len()
+    }
+    pub(crate) fn chain_sizes(&self) -> &[usize; MAX_NUM_CHAINS] {
+        &self.chain_sizes
+    }
+    pub(crate) fn tile_effect(&self, tile: Tile) -> TileEffect {
+        let neighbors = grid_neighbors(tile, &self.grid);
+        if neighbors.is_empty() {
+            return TileEffect::LoneHotel;
+        }
+        let mut chain_mask = 0u8;
+        let mut lone_hotels = 0;
+        for &(_, cell) in neighbors.as_slice() {
+            if let Some(idx) = cell.to_chain_index() {
+                chain_mask |= 1 << idx;
+            } else if cell == GridCell::Hotel {
+                lone_hotels += 1;
+            }
+        }
+        match chain_mask.count_ones() {
+            0 => TileEffect::CreateChain {
+                initial_size: 1 + lone_hotels,
+            },
+            1 => {
+                let chain = chain_mask.trailing_zeros() as usize;
+                let added = 1 + lone_hotels;
+                TileEffect::GrowChain {
+                    chain,
+                    added,
+                    new_size: self.chain_sizes[chain] + added,
+                }
+            }
+            num_chains => {
+                let mut chains = Vec::with_capacity(num_chains as usize);
+                for i in 0..MAX_NUM_CHAINS {
+                    if (chain_mask & (1 << i)) != 0 {
+                        chains.push(i);
+                    }
+                }
+                chains.sort_unstable_by_key(|&i| Reverse(self.chain_sizes[i]));
+                let max_size = self.chain_sizes[chains[0]];
+                let winners = chains
+                    .iter()
+                    .copied()
+                    .filter(|&i| self.chain_sizes[i] == max_size)
+                    .collect();
+                TileEffect::MergeChains {
+                    winners,
+                    chains,
+                    added_hotels: 1 + lone_hotels,
+                }
+            }
+        }
     }
     fn tile_playability(&self, tile: Tile) -> TilePlayability {
         // A tile cannot be played if it would merge two or more safe chains,
@@ -714,14 +784,7 @@ impl GameState {
         self.replenish_hand(self.turn_state.player);
 
         // Check for game over conditions.
-        let chain_sizes = &self.board.chain_sizes;
-        let max_chain_size = *chain_sizes.iter().max().unwrap();
-        let is_game_over = max_chain_size > 40
-            || (max_chain_size >= SAFE_CHAIN_SIZE
-                && chain_sizes
-                    .iter()
-                    .all(|&size| size >= SAFE_CHAIN_SIZE || size == 0));
-        if is_game_over {
+        if is_endgame_sizes(&self.board.chain_sizes) {
             self.start_end_game();
             return;
         }
@@ -750,21 +813,32 @@ impl GameState {
     }
 }
 
+pub(crate) fn is_endgame_sizes(chain_sizes: &[usize; MAX_NUM_CHAINS]) -> bool {
+    let max_chain_size = *chain_sizes.iter().max().unwrap();
+    max_chain_size > 40
+        || (max_chain_size >= SAFE_CHAIN_SIZE
+            && chain_sizes
+                .iter()
+                .all(|&size| size >= SAFE_CHAIN_SIZE || size == 0))
+}
+
 fn split_bonus(bonus: usize, num_recipients: usize) -> usize {
     // Divide evenly and round up to the nearest 100.
     (bonus / num_recipients).next_multiple_of(100)
 }
 
-// Given a stock and its price, calculate the bonuses to be awarded to players.
-fn calculate_bonuses(stock_index: usize, stock_price: usize, players: &[Player]) -> Vec<usize> {
-    let mut cash_gained = vec![0; players.len()];
+pub(crate) fn calculate_bonuses_into(
+    counts: &[usize],
+    stock_price: usize,
+    cash_gained: &mut [usize],
+) {
+    cash_gained.fill(0);
     let mut max_held = 0;
     let mut max_count = 0;
     let mut second_held = 0;
     let mut second_count = 0;
 
-    for p in players {
-        let held = p.stocks[stock_index];
+    for &held in counts {
         if held == 0 {
             continue;
         }
@@ -784,7 +858,7 @@ fn calculate_bonuses(stock_index: usize, stock_price: usize, players: &[Player])
     }
 
     if max_held == 0 {
-        return cash_gained;
+        return;
     }
 
     let majority_bonus = stock_price * 10;
@@ -793,8 +867,8 @@ fn calculate_bonuses(stock_index: usize, stock_price: usize, players: &[Player])
     if max_count > 1 {
         // Bonuses are summed in the case of a tie for first place.
         let share = split_bonus(majority_bonus + second_bonus, max_count);
-        for (cash, p) in cash_gained.iter_mut().zip(players) {
-            if p.stocks[stock_index] == max_held {
+        for (cash, &held) in cash_gained.iter_mut().zip(counts) {
+            if held == max_held {
                 *cash += share;
             }
         }
@@ -802,15 +876,14 @@ fn calculate_bonuses(stock_index: usize, stock_price: usize, players: &[Player])
         // If the majority holder is the only holder, give them
         // the second bonus as well.
         let total = majority_bonus + second_bonus;
-        for (cash, p) in cash_gained.iter_mut().zip(players) {
-            if p.stocks[stock_index] == max_held {
+        for (cash, &held) in cash_gained.iter_mut().zip(counts) {
+            if held == max_held {
                 *cash += total;
             }
         }
     } else {
         let second_share = split_bonus(second_bonus, second_count);
-        for (cash, p) in cash_gained.iter_mut().zip(players) {
-            let held = p.stocks[stock_index];
+        for (cash, &held) in cash_gained.iter_mut().zip(counts) {
             if held == max_held {
                 *cash += majority_bonus;
             } else if held == second_held {
@@ -818,10 +891,21 @@ fn calculate_bonuses(stock_index: usize, stock_price: usize, players: &[Player])
             }
         }
     }
+}
+
+// Given a stock and its price, calculate the bonuses to be awarded to players.
+pub(crate) fn calculate_bonuses(
+    stock_index: usize,
+    stock_price: usize,
+    players: &[Player],
+) -> Vec<usize> {
+    let counts: Vec<usize> = players.iter().map(|p| p.stocks[stock_index]).collect();
+    let mut cash_gained = vec![0; players.len()];
+    calculate_bonuses_into(&counts, stock_price, &mut cash_gained);
     cash_gained
 }
 
-fn chain_stock_price(chain_index: usize, chain_size: usize) -> usize {
+pub(crate) fn chain_stock_price(chain_index: usize, chain_size: usize) -> usize {
     let price = match chain_size {
         0 => return 0,
         2..=6 => chain_size * 100,
