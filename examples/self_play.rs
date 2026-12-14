@@ -26,6 +26,10 @@ fn main() {
     let mut rng = rand::rng();
 
     let num_players = args.agents.len();
+    if !(2..=6).contains(&num_players) {
+        eprintln!("Invalid number of agents: {num_players} (expected 2..=6)");
+        std::process::exit(1);
+    }
     let agents: Vec<_> = args
         .agents
         .iter()

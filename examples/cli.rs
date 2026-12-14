@@ -103,10 +103,7 @@ fn handle_turn(
                 }
             }
         }
-        TurnPhase::GameOver(final_values) => {
-            println!("Game over! Final values: {:?}", final_values);
-            return Ok(None);
-        }
+        TurnPhase::GameOver(_) => unreachable!("GameOver is handled in main"),
     }
     if std::io::stdin().read_line(input)? == 0 {
         return Ok(None);
@@ -161,9 +158,7 @@ fn handle_turn(
             }
             TurnAction::BuyStock(buy_order)
         }
-        TurnPhase::GameOver(_) => {
-            panic!("Game is over, this should be unreachable");
-        }
+        TurnPhase::GameOver(_) => unreachable!("GameOver is handled in main"),
     };
     Ok(Some(action))
 }

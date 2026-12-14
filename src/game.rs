@@ -224,6 +224,9 @@ impl BoardState {
     pub(crate) fn chain_sizes(&self) -> &[usize; MAX_NUM_CHAINS] {
         &self.chain_sizes
     }
+    pub(crate) fn stock_market(&self) -> &[usize; MAX_NUM_CHAINS] {
+        &self.stock_market
+    }
     pub(crate) fn spatial_metrics(&self) -> SpatialMetrics {
         let mut metrics = SpatialMetrics::default();
         for r in 0..GRID_HEIGHT {
@@ -543,24 +546,14 @@ impl GameState {
             return Err(format!("Invalid tile index: {}", idx));
         }
         let tile = self.players[self.turn_state.player].tiles.remove(idx);
-        // Check for neighboring chains or hotels.
-        let neighbors = grid_neighbors(tile, &self.board.grid);
-        if neighbors.is_empty() {
+        match self.board.tile_effect(tile) {
             // Just a single hotel.
-            self.board.grid[tile.0][tile.1] = GridCell::Hotel;
-            self.enter_buy_phase_or_next_player();
-            return Ok(());
-        }
-        // Find unique neighboring chains using a bitmask.
-        let mut chain_mask = 0u8;
-        for &(_, cell) in neighbors.as_slice() {
-            if let Some(chain_idx) = cell.to_chain_index() {
-                chain_mask |= 1 << chain_idx;
+            TileEffect::LoneHotel => {
+                self.board.grid[tile.0][tile.1] = GridCell::Hotel;
+                self.enter_buy_phase_or_next_player();
             }
-        }
-        match chain_mask.count_ones() {
             // New chain.
-            0 => {
+            TileEffect::CreateChain { .. } => {
                 let available_chains = self
                     .board
                     .chain_sizes
@@ -571,47 +564,32 @@ impl GameState {
                 self.turn_state.phase = TurnPhase::CreateChain(tile, available_chains);
             }
             // Joining an existing chain.
-            1 => {
-                let chain_index = chain_mask.trailing_zeros() as usize;
-                let chain = GridCell::from_chain_idx(chain_index);
-                self.board.grid[tile.0][tile.1] = chain;
-                self.board.chain_sizes[chain_index] += 1;
-                for &(t, cell) in neighbors.as_slice() {
-                    if let GridCell::Hotel = cell {
-                        self.board.grid[t.0][t.1] = chain;
-                        self.board.chain_sizes[chain_index] += 1;
+            TileEffect::GrowChain { chain, added, .. } => {
+                let cell = GridCell::from_chain_idx(chain);
+                self.board.grid[tile.0][tile.1] = cell;
+                for &(t, neighbor) in grid_neighbors(tile, &self.board.grid).as_slice() {
+                    if neighbor == GridCell::Hotel {
+                        self.board.grid[t.0][t.1] = cell;
                     }
                 }
+                self.board.chain_sizes[chain] += added;
                 self.enter_buy_phase_or_next_player();
             }
             // Merging 2+ chains.
-            num_chains => {
-                let mut candidates = Vec::with_capacity(num_chains as usize);
-                for i in 0..MAX_NUM_CHAINS {
-                    if (chain_mask & (1 << i)) != 0 {
-                        candidates.push(i);
-                    }
-                }
-                // Sort candidates by chain size, descending.
-                candidates.sort_unstable_by_key(|&i| Reverse(self.board.chain_sizes[i]));
-                // Only the largest chain can be the winner of the merge.
-                let max_chain_size = self.board.chain_sizes[candidates[0]];
-                let winner_choices = candidates
-                    .iter()
-                    .copied()
-                    .filter(|&i| self.board.chain_sizes[i] == max_chain_size)
-                    .collect();
+            TileEffect::MergeChains {
+                winners, chains, ..
+            } => {
                 // Assign newly-chained hotel tiles to a dummy chain.
                 // This brings adjacent non-chain hotels into the chain, even
                 // though the player may still need to decide which chain is
                 // the winner of the merger.
                 self.board.grid[tile.0][tile.1] = GridCell::Dummy;
-                for &(t, c) in neighbors.as_slice() {
-                    if let GridCell::Hotel = c {
+                for &(t, c) in grid_neighbors(tile, &self.board.grid).as_slice() {
+                    if c == GridCell::Hotel {
                         self.board.grid[t.0][t.1] = GridCell::Dummy;
                     }
                 }
-                self.turn_state.phase = TurnPhase::PickWinningChain(winner_choices, candidates);
+                self.turn_state.phase = TurnPhase::PickWinningChain(winners, chains);
             }
         }
         Ok(())
