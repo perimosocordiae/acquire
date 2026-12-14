@@ -1,3 +1,5 @@
+use std::cmp::Reverse;
+
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
@@ -7,7 +9,7 @@ const GRID_WIDTH: usize = 12;
 const GRID_HEIGHT: usize = 9;
 pub const MAX_NUM_CHAINS: usize = 7;
 const STOCKS_PER_CHAIN: usize = 25;
-const BUY_LIMIT: usize = 3;
+pub(crate) const BUY_LIMIT: usize = 3;
 const HAND_SIZE: usize = 6;
 const SAFE_CHAIN_SIZE: usize = 11;
 const DUMMY_CHAIN_INDEX: usize = 999;
@@ -175,7 +177,7 @@ impl std::fmt::Display for BoardState {
                     GridCell::Dummy => write!(f, "X")?,
                     _ => {
                         let name = &self.chain_names[cell.to_chain_index().unwrap()];
-                        write!(f, "{}", name.chars().next().unwrap())?
+                        write!(f, "{}", name.chars().next().unwrap_or('?'))?
                     }
                 }
             }
@@ -196,12 +198,14 @@ impl BoardState {
         if neighbors.is_empty() {
             return TilePlayability::Playable;
         }
-        let mut neighbor_chains = neighbors
-            .iter()
-            .filter_map(|(_, cell)| cell.to_chain_index())
-            .collect::<Vec<usize>>();
+        let mut chain_mask = 0u8;
+        for &(_, cell) in neighbors.as_slice() {
+            if let Some(idx) = cell.to_chain_index() {
+                chain_mask |= 1 << idx;
+            }
+        }
         // Check for new chain creation.
-        if neighbor_chains.is_empty() {
+        if chain_mask == 0 {
             return if self.chain_sizes.contains(&0) {
                 TilePlayability::Playable
             } else {
@@ -209,12 +213,12 @@ impl BoardState {
             };
         }
         // Check for safe neighbor chains.
-        neighbor_chains.sort_unstable();
-        neighbor_chains.dedup();
-        let num_safe_neighbors = neighbor_chains
-            .into_iter()
-            .filter(|&i| self.chain_sizes[i] >= SAFE_CHAIN_SIZE)
-            .count();
+        let mut num_safe_neighbors = 0;
+        for (i, &size) in self.chain_sizes.iter().enumerate() {
+            if (chain_mask & (1 << i)) != 0 && size >= SAFE_CHAIN_SIZE {
+                num_safe_neighbors += 1;
+            }
+        }
         if num_safe_neighbors <= 1 {
             TilePlayability::Playable
         } else {
@@ -344,16 +348,23 @@ impl GameState {
         }
         value
     }
-    fn tile_playability(&self, tile: Tile) -> TilePlayability {
-        self.board.tile_playability(tile)
+    pub(crate) fn player_values(&self) -> Vec<usize> {
+        (0..self.players.len())
+            .map(|i| self.player_value(i))
+            .collect()
+    }
+    pub(crate) fn current_player(&self) -> usize {
+        match self.turn_state.phase {
+            TurnPhase::ResolveMerger(_, _, idx) => idx,
+            _ => self.turn_state.player,
+        }
     }
     fn place_tile(&mut self, idx: usize) -> Result<(), String> {
-        if let TurnPhase::PlaceTile(valid_indices) = &self.turn_state.phase {
-            if !valid_indices.contains(&idx) {
-                return Err(format!("Invalid tile index: {}", idx));
-            }
-        } else {
+        let TurnPhase::PlaceTile(valid_indices) = &self.turn_state.phase else {
             return Err(format!("Wrong phase: {:?}", self.turn_state.phase));
+        };
+        if !valid_indices.contains(&idx) {
+            return Err(format!("Invalid tile index: {}", idx));
         }
         let tile = self.players[self.turn_state.player].tiles.remove(idx);
         // Check for neighboring chains or hotels.
@@ -364,14 +375,14 @@ impl GameState {
             self.enter_buy_phase_or_next_player();
             return Ok(());
         }
-        // Find neighboring tiles that are part of a chain.
-        let mut candidates = neighbors
-            .iter()
-            .filter_map(|(_, cell)| cell.to_chain_index())
-            .collect::<Vec<usize>>();
-        candidates.sort_unstable();
-        candidates.dedup();
-        match candidates.len() {
+        // Find unique neighboring chains using a bitmask.
+        let mut chain_mask = 0u8;
+        for &(_, cell) in neighbors.as_slice() {
+            if let Some(chain_idx) = cell.to_chain_index() {
+                chain_mask |= 1 << chain_idx;
+            }
+        }
+        match chain_mask.count_ones() {
             // New chain.
             0 => {
                 let available_chains = self
@@ -379,18 +390,17 @@ impl GameState {
                     .chain_sizes
                     .iter()
                     .enumerate()
-                    .filter(|&(_, &size)| size == 0)
-                    .map(|(i, _)| i)
-                    .collect::<Vec<usize>>();
+                    .filter_map(|(i, &size)| (size == 0).then_some(i))
+                    .collect();
                 self.turn_state.phase = TurnPhase::CreateChain(tile, available_chains);
             }
             // Joining an existing chain.
             1 => {
-                let chain_index = candidates[0];
+                let chain_index = chain_mask.trailing_zeros() as usize;
                 let chain = GridCell::from_chain_idx(chain_index);
                 self.board.grid[tile.0][tile.1] = chain;
                 self.board.chain_sizes[chain_index] += 1;
-                for (t, cell) in neighbors {
+                for &(t, cell) in neighbors.as_slice() {
                     if let GridCell::Hotel = cell {
                         self.board.grid[t.0][t.1] = chain;
                         self.board.chain_sizes[chain_index] += 1;
@@ -399,22 +409,28 @@ impl GameState {
                 self.enter_buy_phase_or_next_player();
             }
             // Merging 2+ chains.
-            _ => {
+            num_chains => {
+                let mut candidates = Vec::with_capacity(num_chains as usize);
+                for i in 0..MAX_NUM_CHAINS {
+                    if (chain_mask & (1 << i)) != 0 {
+                        candidates.push(i);
+                    }
+                }
                 // Sort candidates by chain size, descending.
-                candidates.sort_unstable_by_key(|&i| 1000 - self.board.chain_sizes[i]);
+                candidates.sort_unstable_by_key(|&i| Reverse(self.board.chain_sizes[i]));
                 // Only the largest chain can be the winner of the merge.
                 let max_chain_size = self.board.chain_sizes[candidates[0]];
-                let winner_choices: Vec<usize> = candidates
+                let winner_choices = candidates
                     .iter()
-                    .filter(|&i| self.board.chain_sizes[*i] == max_chain_size)
                     .copied()
+                    .filter(|&i| self.board.chain_sizes[i] == max_chain_size)
                     .collect();
                 // Assign newly-chained hotel tiles to a dummy chain.
                 // This brings adjacent non-chain hotels into the chain, even
                 // though the player may still need to decide which chain is
                 // the winner of the merger.
                 self.board.grid[tile.0][tile.1] = GridCell::Dummy;
-                for (t, c) in neighbors {
+                for &(t, c) in neighbors.as_slice() {
                     if let GridCell::Hotel = c {
                         self.board.grid[t.0][t.1] = GridCell::Dummy;
                     }
@@ -425,190 +441,184 @@ impl GameState {
         Ok(())
     }
     fn create_chain(&mut self, chain_index: usize) -> Result<(), String> {
-        if let TurnPhase::CreateChain(tile, valid_indices) = &self.turn_state.phase {
-            if !valid_indices.contains(&chain_index) {
-                return Err(format!("Invalid chain index: {}", chain_index));
-            }
-            if self.board.chain_sizes[chain_index] != 0 {
-                return Err(format!("Chain {} already exists", chain_index));
-            }
-            let neighbors = grid_neighbors(*tile, &self.board.grid);
-            self.board.chain_sizes[chain_index] = 1 + neighbors.len();
-            let chain = GridCell::from_chain_idx(chain_index);
-            self.board.grid[tile.0][tile.1] = chain;
-            for (t, _) in neighbors {
-                self.board.grid[t.0][t.1] = chain;
-            }
-            // Founder's bonus: one free stock.
-            if self.board.stock_market[chain_index] > 0 {
-                self.board.stock_market[chain_index] -= 1;
-                self.players[self.turn_state.player].stocks[chain_index] += 1;
-            }
-            self.enter_buy_phase_or_next_player();
-            Ok(())
-        } else {
-            Err(format!("Wrong phase: {:?}", self.turn_state.phase))
+        let TurnPhase::CreateChain(tile, valid_indices) = &self.turn_state.phase else {
+            return Err(format!("Wrong phase: {:?}", self.turn_state.phase));
+        };
+        if !valid_indices.contains(&chain_index) {
+            return Err(format!("Invalid chain index: {}", chain_index));
         }
+        if self.board.chain_sizes[chain_index] != 0 {
+            return Err(format!("Chain {} already exists", chain_index));
+        }
+        let tile = *tile;
+        let neighbors = grid_neighbors(tile, &self.board.grid);
+        self.board.chain_sizes[chain_index] = 1 + neighbors.len();
+        let chain = GridCell::from_chain_idx(chain_index);
+        self.board.grid[tile.0][tile.1] = chain;
+        for &(t, _) in neighbors.as_slice() {
+            self.board.grid[t.0][t.1] = chain;
+        }
+        // Founder's bonus: one free stock.
+        if self.board.stock_market[chain_index] > 0 {
+            self.board.stock_market[chain_index] -= 1;
+            self.players[self.turn_state.player].stocks[chain_index] += 1;
+        }
+        self.enter_buy_phase_or_next_player();
+        Ok(())
     }
     fn pick_winning_chain(&mut self, chain_index: usize) -> Result<(), String> {
-        if let TurnPhase::PickWinningChain(valid_indices, merging_chains) = &self.turn_state.phase {
-            if !valid_indices.contains(&chain_index) {
-                return Err(format!("Invalid chain index: {}", chain_index));
-            }
-            let loser_chains = merging_chains
-                .iter()
-                .filter(|&&i| i != chain_index)
-                .copied()
-                .collect::<Vec<usize>>();
-            // Update the grid and count additions to the winning chain.
-            let winner_chain = GridCell::from_chain_idx(chain_index);
-            let mut new_hotels = 0;
-            for row in &mut self.board.grid {
-                for cell in row {
-                    if *cell == GridCell::Dummy {
-                        *cell = winner_chain;
-                        new_hotels += 1;
-                    } else if let Some(idx) = cell.to_chain_index()
-                        && loser_chains.contains(&idx)
-                    {
-                        *cell = winner_chain;
-                        new_hotels += 1;
-                    }
+        let TurnPhase::PickWinningChain(valid_indices, merging_chains) = &self.turn_state.phase
+        else {
+            return Err(format!("Wrong phase: {:?}", self.turn_state.phase));
+        };
+        if !valid_indices.contains(&chain_index) {
+            return Err(format!("Invalid chain index: {}", chain_index));
+        }
+        let loser_chains: Vec<usize> = merging_chains
+            .iter()
+            .copied()
+            .filter(|&i| i != chain_index)
+            .collect();
+        let loser_mask = loser_chains.iter().fold(0u8, |mask, &i| mask | (1 << i));
+        // Update the grid and count additions to the winning chain.
+        let winner_chain = GridCell::from_chain_idx(chain_index);
+        let mut new_hotels = 0;
+        for row in &mut self.board.grid {
+            for cell in row {
+                if *cell == GridCell::Dummy {
+                    *cell = winner_chain;
+                    new_hotels += 1;
+                } else if let Some(idx) = cell.to_chain_index()
+                    && (loser_mask & (1 << idx)) != 0
+                {
+                    *cell = winner_chain;
+                    new_hotels += 1;
                 }
             }
-            // Update the winning chain's size.
-            self.board.chain_sizes[chain_index] += new_hotels;
-
-            // Pay bonuses to players who have stocks in the losing chains.
-            let idx = loser_chains[0];
-            let bonus_cash = calculate_bonuses(idx, self.stock_price(idx), &self.players);
-            self.turn_state.phase =
-                TurnPhase::DistributeBonuses(chain_index, loser_chains, bonus_cash);
-            Ok(())
-        } else {
-            Err(format!("Wrong phase: {:?}", self.turn_state.phase))
         }
+        // Update the winning chain's size.
+        self.board.chain_sizes[chain_index] += new_hotels;
+
+        // Pay bonuses to players who have stocks in the losing chains.
+        let idx = loser_chains[0];
+        let bonus_cash = calculate_bonuses(idx, self.stock_price(idx), &self.players);
+        self.turn_state.phase = TurnPhase::DistributeBonuses(chain_index, loser_chains, bonus_cash);
+        Ok(())
     }
     fn award_bonuses(&mut self) -> Result<(), String> {
-        if let TurnPhase::DistributeBonuses(winner_chain, loser_chains, bonus_cash) =
+        let TurnPhase::DistributeBonuses(winner_chain, loser_chains, bonus_cash) =
             &self.turn_state.phase
-        {
-            // Deposit the bonus for each player.
-            for (i, &bonus) in bonus_cash.iter().enumerate() {
-                self.players[i].cash += bonus;
-            }
-            if *winner_chain == DUMMY_CHAIN_INDEX {
-                // It's the end of the game.
-                if loser_chains.len() > 1 {
-                    // More bonuses to award.
-                    let idx = loser_chains[1];
-                    self.turn_state.phase = TurnPhase::DistributeBonuses(
-                        DUMMY_CHAIN_INDEX,
-                        loser_chains[1..].to_vec(),
-                        calculate_bonuses(idx, self.stock_price(idx), &self.players),
-                    );
-                } else {
-                    let final_values = (0..self.players.len())
-                        .map(|i| self.player_value(i))
-                        .collect();
-                    self.turn_state.phase = TurnPhase::GameOver(final_values);
-                }
-            } else {
-                // Ask the player to sell/trade shares of the first losing chain.
-                self.turn_state.phase = TurnPhase::ResolveMerger(
-                    *winner_chain,
-                    loser_chains.to_vec(),
-                    self.turn_state.player,
-                );
-            }
-            Ok(())
-        } else {
-            Err(format!("Wrong phase: {:?}", self.turn_state.phase))
+        else {
+            return Err(format!("Wrong phase: {:?}", self.turn_state.phase));
+        };
+        // Deposit the bonus for each player.
+        for (player, &bonus) in self.players.iter_mut().zip(bonus_cash) {
+            player.cash += bonus;
         }
+        if *winner_chain == DUMMY_CHAIN_INDEX {
+            // It's the end of the game.
+            if loser_chains.len() > 1 {
+                // More bonuses to award.
+                let idx = loser_chains[1];
+                let remaining = loser_chains[1..].to_vec();
+                let bonus_cash = calculate_bonuses(idx, self.stock_price(idx), &self.players);
+                self.turn_state.phase =
+                    TurnPhase::DistributeBonuses(DUMMY_CHAIN_INDEX, remaining, bonus_cash);
+            } else {
+                self.turn_state.phase = TurnPhase::GameOver(self.player_values());
+            }
+        } else {
+            // Ask the player to sell/trade shares of the first losing chain.
+            self.turn_state.phase = TurnPhase::ResolveMerger(
+                *winner_chain,
+                loser_chains.to_vec(),
+                self.turn_state.player,
+            );
+        }
+        Ok(())
     }
     fn resolve_merger(&mut self, sell_amount: usize, trade_amount: usize) -> Result<(), String> {
-        if let TurnPhase::ResolveMerger(winner_chain, loser_chains, selling_player) =
+        let TurnPhase::ResolveMerger(winner_chain, loser_chains, selling_player) =
             &self.turn_state.phase
-        {
-            let loser_index = loser_chains[0];
-            let loser_price = self.stock_price(loser_index);
+        else {
+            return Err(format!("Wrong phase: {:?}", self.turn_state.phase));
+        };
+        let winner_chain = *winner_chain;
+        let selling_player = *selling_player;
+        let loser_index = loser_chains[0];
+        let loser_price = self.stock_price(loser_index);
 
-            if !trade_amount.is_multiple_of(2) {
-                return Err(format!("Trade amount must be even, got {}.", trade_amount));
-            }
-            let Some(num_not_kept) = sell_amount.checked_add(trade_amount) else {
-                return Err("Invalid sell/trade amount.".to_string());
-            };
-            let num_traded = trade_amount / 2;
-            // Validate that the selling player has enough stocks to sell / trade.
-            let prev_stocks = self.players[*selling_player].stocks[loser_index];
-            if prev_stocks < num_not_kept {
-                return Err(format!(
-                    "Cannot sell/trade {} stocks of {}, only have {} total.",
-                    num_not_kept, self.board.chain_names[loser_index], prev_stocks
-                ));
-            }
-            // Validate that there are enough winner chain stocks to trade for.
-            if num_traded > self.board.stock_market[*winner_chain] {
-                return Err(format!(
-                    "Cannot trade {} stocks of {}, market has {} available.",
-                    num_traded,
-                    self.board.chain_names[*winner_chain],
-                    self.board.stock_market[*winner_chain]
-                ));
-            }
-
-            self.players[*selling_player].stocks[loser_index] -= num_not_kept;
-            self.players[*selling_player].cash += loser_price * sell_amount;
-            self.board.stock_market[loser_index] += num_not_kept;
-            self.board.stock_market[*winner_chain] -= num_traded;
-            self.players[*selling_player].stocks[*winner_chain] += num_traded;
-
-            let next_player = (selling_player + 1) % self.players.len();
-            if next_player == self.turn_state.player {
-                // This merger is complete.
-                self.board.chain_sizes[loser_index] = 0;
-                if loser_chains.len() > 1 {
-                    // There are more mergers to resolve.
-                    let idx = loser_chains[1];
-                    self.turn_state.phase = TurnPhase::DistributeBonuses(
-                        *winner_chain,
-                        loser_chains[1..].to_vec(),
-                        calculate_bonuses(idx, self.stock_price(idx), &self.players),
-                    );
-                } else {
-                    // All mergers are resolved, move on to the buy phase.
-                    self.enter_buy_phase_or_next_player();
-                }
-            } else {
-                // Let the next player resolve the merger.
-                self.turn_state.phase =
-                    TurnPhase::ResolveMerger(*winner_chain, loser_chains.clone(), next_player);
-            }
-            Ok(())
-        } else {
-            Err(format!("Wrong phase: {:?}", self.turn_state.phase))
+        if !trade_amount.is_multiple_of(2) {
+            return Err(format!("Trade amount must be even, got {}.", trade_amount));
         }
+        let Some(num_not_kept) = sell_amount.checked_add(trade_amount) else {
+            return Err("Invalid sell/trade amount.".to_string());
+        };
+        let num_traded = trade_amount / 2;
+        // Validate that the selling player has enough stocks to sell / trade.
+        let prev_stocks = self.players[selling_player].stocks[loser_index];
+        if prev_stocks < num_not_kept {
+            return Err(format!(
+                "Cannot sell/trade {} stocks of {}, only have {} total.",
+                num_not_kept, self.board.chain_names[loser_index], prev_stocks
+            ));
+        }
+        // Validate that there are enough winner chain stocks to trade for.
+        if num_traded > self.board.stock_market[winner_chain] {
+            return Err(format!(
+                "Cannot trade {} stocks of {}, market has {} available.",
+                num_traded,
+                self.board.chain_names[winner_chain],
+                self.board.stock_market[winner_chain]
+            ));
+        }
+
+        self.players[selling_player].stocks[loser_index] -= num_not_kept;
+        self.players[selling_player].cash += loser_price * sell_amount;
+        self.board.stock_market[loser_index] += num_not_kept;
+        self.board.stock_market[winner_chain] -= num_traded;
+        self.players[selling_player].stocks[winner_chain] += num_traded;
+
+        let next_player = (selling_player + 1) % self.players.len();
+        if next_player == self.turn_state.player {
+            // This merger is complete.
+            self.board.chain_sizes[loser_index] = 0;
+            if loser_chains.len() > 1 {
+                // There are more mergers to resolve.
+                let idx = loser_chains[1];
+                let remaining = loser_chains[1..].to_vec();
+                let bonus_cash = calculate_bonuses(idx, self.stock_price(idx), &self.players);
+                self.turn_state.phase =
+                    TurnPhase::DistributeBonuses(winner_chain, remaining, bonus_cash);
+            } else {
+                // All mergers are resolved, move on to the buy phase.
+                self.enter_buy_phase_or_next_player();
+            }
+        } else {
+            // Let the next player resolve the merger.
+            self.turn_state.phase =
+                TurnPhase::ResolveMerger(winner_chain, loser_chains.clone(), next_player);
+        }
+        Ok(())
     }
     fn buy_stock(&mut self, buy_order: [usize; MAX_NUM_CHAINS]) -> Result<(), String> {
-        if let TurnPhase::BuyStock(available) = &self.turn_state.phase {
-            let total_bought = buy_order
-                .iter()
-                .try_fold(0usize, |acc, &n| acc.checked_add(n))
-                .ok_or_else(|| "Too many stocks bought".to_string())?;
-            if total_bought > BUY_LIMIT {
-                return Err(format!("Too many stocks bought: {}", total_bought));
-            }
-            for (chain_index, &num_stocks) in buy_order.iter().enumerate() {
-                if available[chain_index] < num_stocks {
-                    return Err(format!(
-                        "Not enough stocks available for chain {}: {} < {}",
-                        chain_index, available[chain_index], num_stocks
-                    ));
-                }
-            }
-        } else {
+        let TurnPhase::BuyStock(available) = &self.turn_state.phase else {
             return Err(format!("Wrong phase: {:?}", self.turn_state.phase));
+        };
+        let total_bought = buy_order
+            .iter()
+            .try_fold(0usize, |acc, &n| acc.checked_add(n))
+            .ok_or_else(|| "Too many stocks bought".to_string())?;
+        if total_bought > BUY_LIMIT {
+            return Err(format!("Too many stocks bought: {}", total_bought));
+        }
+        for (chain_index, &num_stocks) in buy_order.iter().enumerate() {
+            if available[chain_index] < num_stocks {
+                return Err(format!(
+                    "Not enough stocks available for chain {}: {} < {}",
+                    chain_index, available[chain_index], num_stocks
+                ));
+            }
         }
         let mut cash_spent = 0;
         for (chain_index, &num_stocks) in buy_order.iter().enumerate() {
@@ -684,22 +694,19 @@ impl GameState {
         })
     }
     fn start_end_game(&mut self) {
-        let active_chains = self
+        let active_chains: Vec<usize> = self
             .board
             .chain_sizes
             .iter()
             .enumerate()
-            .filter_map(|(i, &size)| if size > 0 { Some(i) } else { None })
-            .collect::<Vec<usize>>();
+            .filter_map(|(i, &size)| (size > 0).then_some(i))
+            .collect();
         if let Some(&idx) = active_chains.first() {
             let bonus_cash = calculate_bonuses(idx, self.stock_price(idx), &self.players);
             self.turn_state.phase =
                 TurnPhase::DistributeBonuses(DUMMY_CHAIN_INDEX, active_chains, bonus_cash);
         } else {
-            let final_values = (0..self.players.len())
-                .map(|i| self.player_value(i))
-                .collect();
-            self.turn_state.phase = TurnPhase::GameOver(final_values);
+            self.turn_state.phase = TurnPhase::GameOver(self.player_values());
         }
     }
     fn next_player(&mut self) {
@@ -726,7 +733,7 @@ impl GameState {
             .tiles
             .iter()
             .enumerate()
-            .filter_map(|(i, &tile)| match self.tile_playability(tile) {
+            .filter_map(|(i, &tile)| match self.board.tile_playability(tile) {
                 TilePlayability::Playable => Some(i),
                 _ => None,
             })
@@ -743,64 +750,72 @@ impl GameState {
     }
 }
 
-fn distribute_bonus(bonus: usize, receiving_players: &[usize], cash: &mut [usize]) {
-    let mut amount = bonus / receiving_players.len();
-    // Round up to the nearest 100.
-    if amount % 100 != 0 {
-        amount += 100 - (amount % 100);
-    }
-    for p in receiving_players {
-        cash[*p] += amount;
-    }
+fn split_bonus(bonus: usize, num_recipients: usize) -> usize {
+    // Divide evenly and round up to the nearest 100.
+    (bonus / num_recipients).next_multiple_of(100)
 }
 
 // Given a stock and its price, calculate the bonuses to be awarded to players.
 fn calculate_bonuses(stock_index: usize, stock_price: usize, players: &[Player]) -> Vec<usize> {
     let mut cash_gained = vec![0; players.len()];
-    if players.is_empty() {
-        return cash_gained;
+    let mut max_held = 0;
+    let mut max_count = 0;
+    let mut second_held = 0;
+    let mut second_count = 0;
+
+    for p in players {
+        let held = p.stocks[stock_index];
+        if held == 0 {
+            continue;
+        }
+        if held > max_held {
+            second_held = max_held;
+            second_count = max_count;
+            max_held = held;
+            max_count = 1;
+        } else if held == max_held {
+            max_count += 1;
+        } else if held > second_held {
+            second_held = held;
+            second_count = 1;
+        } else if held == second_held {
+            second_count += 1;
+        }
     }
-    let majority_bonus = stock_price * 10;
-    let second_bonus = majority_bonus / 2;
-    // Sort players by how many of this stock they have.
-    let mut holdings: Vec<(usize, usize)> = players
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (p.stocks[stock_index], i))
-        .collect();
-    holdings.sort_unstable();
-    holdings.reverse();
-    let max_held = holdings[0].0;
+
     if max_held == 0 {
         return cash_gained;
     }
-    let majority_players: Vec<usize> = holdings
-        .iter()
-        .filter(|(held, _)| *held == max_held)
-        .map(|(_, i)| *i)
-        .collect();
-    if majority_players.len() > 1 {
+
+    let majority_bonus = stock_price * 10;
+    let second_bonus = majority_bonus / 2;
+
+    if max_count > 1 {
         // Bonuses are summed in the case of a tie for first place.
-        distribute_bonus(
-            majority_bonus + second_bonus,
-            &majority_players,
-            &mut cash_gained,
-        );
-    } else {
-        let majority_player = majority_players[0];
-        cash_gained[majority_player] += majority_bonus;
-        let second_held = holdings.get(1).map_or(0, |&(held, _)| held);
+        let share = split_bonus(majority_bonus + second_bonus, max_count);
+        for (cash, p) in cash_gained.iter_mut().zip(players) {
+            if p.stocks[stock_index] == max_held {
+                *cash += share;
+            }
+        }
+    } else if second_held == 0 {
         // If the majority holder is the only holder, give them
         // the second bonus as well.
-        if second_held == 0 {
-            cash_gained[majority_player] += second_bonus;
-        } else {
-            let second_players: Vec<usize> = holdings
-                .iter()
-                .filter(|(held, _)| *held == second_held)
-                .map(|(_, i)| *i)
-                .collect();
-            distribute_bonus(second_bonus, &second_players, &mut cash_gained);
+        let total = majority_bonus + second_bonus;
+        for (cash, p) in cash_gained.iter_mut().zip(players) {
+            if p.stocks[stock_index] == max_held {
+                *cash += total;
+            }
+        }
+    } else {
+        let second_share = split_bonus(second_bonus, second_count);
+        for (cash, p) in cash_gained.iter_mut().zip(players) {
+            let held = p.stocks[stock_index];
+            if held == max_held {
+                *cash += majority_bonus;
+            } else if held == second_held {
+                *cash += second_share;
+            }
         }
     }
     cash_gained
@@ -808,15 +823,13 @@ fn calculate_bonuses(stock_index: usize, stock_price: usize, players: &[Player])
 
 fn chain_stock_price(chain_index: usize, chain_size: usize) -> usize {
     let price = match chain_size {
-        0..=0 => {
-            return 0;
-        }
+        0 => return 0,
         2..=6 => chain_size * 100,
         7..=10 => 600,
         11..=20 => 700,
         21..=30 => 800,
         31..=40 => 900,
-        41..=999 => 1000,
+        41.. => 1000,
         _ => panic!("Invalid chain size"),
     };
     match chain_index {
@@ -827,11 +840,35 @@ fn chain_stock_price(chain_index: usize, chain_size: usize) -> usize {
     }
 }
 
-fn grid_neighbors(
-    tile: Tile,
-    grid: &[[GridCell; GRID_WIDTH]; GRID_HEIGHT],
-) -> Vec<(Tile, GridCell)> {
-    let mut neighbors = Vec::new();
+#[derive(Debug, PartialEq)]
+struct Neighbors {
+    items: [(Tile, GridCell); 4],
+    len: usize,
+}
+impl Neighbors {
+    fn new() -> Self {
+        Self {
+            items: [(Tile(0, 0), GridCell::Empty); 4],
+            len: 0,
+        }
+    }
+    fn push(&mut self, item: (Tile, GridCell)) {
+        self.items[self.len] = item;
+        self.len += 1;
+    }
+    fn as_slice(&self) -> &[(Tile, GridCell)] {
+        &self.items[..self.len]
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+fn grid_neighbors(tile: Tile, grid: &[[GridCell; GRID_WIDTH]; GRID_HEIGHT]) -> Neighbors {
+    let mut neighbors = Neighbors::new();
     let mut maybe_push = |r: usize, c: usize| {
         let cell = grid[r][c];
         if cell != GridCell::Empty {
@@ -919,14 +956,11 @@ mod tests {
     }
 
     #[test]
-    fn distributes_bonus() {
-        let mut cash = [0; 3];
+    fn splits_bonus() {
         // 1000 split 3 ways is rounded up to 400 each.
-        distribute_bonus(1000, &[0, 1, 2], &mut cash);
-        assert_eq!(cash, [400, 400, 400]);
+        assert_eq!(split_bonus(1000, 3), 400);
         // 100 to a single player.
-        distribute_bonus(100, &[0], &mut cash);
-        assert_eq!(cash, [500, 400, 400]);
+        assert_eq!(split_bonus(100, 1), 100);
     }
 
     #[test]
@@ -1027,18 +1061,18 @@ mod tests {
     #[test]
     fn finds_grid_neighbors() {
         let mut grid = [[GridCell::Empty; GRID_WIDTH]; GRID_HEIGHT];
-        assert_eq!(grid_neighbors(Tile(0, 0), &grid), vec![]);
+        assert_eq!(grid_neighbors(Tile(0, 0), &grid).as_slice(), &[]);
         // One neighbor
         grid[1][1] = GridCell::Hotel;
         assert_eq!(
-            grid_neighbors(Tile(2, 1), &grid),
-            vec![(Tile(1, 1), GridCell::Hotel)]
+            grid_neighbors(Tile(2, 1), &grid).as_slice(),
+            &[(Tile(1, 1), GridCell::Hotel)]
         );
         // Two neighbors.
         grid[3][1] = GridCell::Chain1;
         assert_eq!(
-            grid_neighbors(Tile(2, 1), &grid),
-            vec![
+            grid_neighbors(Tile(2, 1), &grid).as_slice(),
+            &[
                 (Tile(1, 1), GridCell::Hotel),
                 (Tile(3, 1), GridCell::Chain1),
             ]

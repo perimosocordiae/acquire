@@ -2,7 +2,7 @@ use blau_api::AiLevel;
 use rand::Rng;
 use rand::seq::{IndexedRandom, IteratorRandom};
 
-use crate::game::{GameState, MAX_NUM_CHAINS, TurnAction, TurnPhase};
+use crate::game::{BUY_LIMIT, GameState, MAX_NUM_CHAINS, TurnAction, TurnPhase};
 
 pub trait Agent {
     fn choose_action(&self, game: &GameState) -> TurnAction;
@@ -60,22 +60,23 @@ impl Agent for RandomAgent {
             }
             TurnPhase::BuyStock(buyable_amounts) => {
                 let my_cash = game.players[game.turn_state.player].cash;
-                // Add one index for each buyable share.
-                let mut buyable_shares = Vec::new();
+                // Add one index for each buyable share (up to BUY_LIMIT per chain).
+                let mut buyable_shares = [0; MAX_NUM_CHAINS * BUY_LIMIT];
+                let mut num_buyable = 0;
                 for (i, &amount) in buyable_amounts.iter().enumerate() {
                     let price = game.stock_price(i);
                     if amount > 0 && price <= my_cash {
-                        let max_shares = (my_cash / price).min(3).min(amount);
-                        for _ in 0..max_shares {
-                            buyable_shares.push(i);
-                        }
+                        let max_shares = (my_cash / price).min(BUY_LIMIT).min(amount);
+                        buyable_shares[num_buyable..num_buyable + max_shares].fill(i);
+                        num_buyable += max_shares;
                     }
                 }
-                // Pick up to 3 random buyable shares and buy them, skipping any
+                // Pick up to BUY_LIMIT random buyable shares and buy them, skipping any
                 // that exceed remaining cash.
                 let mut buy_order = [0; MAX_NUM_CHAINS];
                 let mut buy_price = 0;
-                for &chain_idx in buyable_shares.choose_multiple(&mut rng, 3) {
+                for &chain_idx in buyable_shares[..num_buyable].choose_multiple(&mut rng, BUY_LIMIT)
+                {
                     let price = game.stock_price(chain_idx);
                     if buy_price + price <= my_cash {
                         buy_price += price;

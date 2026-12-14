@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     agent::{Agent, create_agent},
-    game::{self, BoardState, GameState, Player, TurnAction, TurnPhase, TurnState},
+    game::{self, BoardState, GameState, Player, TurnAction, TurnState},
 };
 
 #[derive(Serialize)]
@@ -52,29 +52,18 @@ pub struct AcquireAPI {
 }
 
 impl AcquireAPI {
-    fn curr_player_idx(&self) -> usize {
-        match self.state.turn_state.phase {
-            TurnPhase::ResolveMerger(_, _, idx) => idx,
-            _ => self.state.turn_state.player,
-        }
-    }
     fn view(&self, player_idx: usize) -> Result<String> {
         let other_players = self
             .state
             .players
             .iter()
             .enumerate()
-            .filter_map(|(idx, p)| {
-                if idx != player_idx {
-                    Some(OtherPlayer {
-                        idx,
-                        cash: p.cash,
-                        stocks: p.total_shares(),
-                        tiles: p.num_tiles(),
-                    })
-                } else {
-                    None
-                }
+            .filter(|&(idx, _)| idx != player_idx)
+            .map(|(idx, p)| OtherPlayer {
+                idx,
+                cash: p.cash,
+                stocks: p.total_shares(),
+                tiles: p.num_tiles(),
             })
             .collect();
         let data = PlayerView {
@@ -92,7 +81,7 @@ impl AcquireAPI {
         action: TurnAction,
         notice_cb: &mut dyn FnMut(&str, &str),
     ) -> Result<()> {
-        let acting_player = self.curr_player_idx();
+        let acting_player = self.state.current_player();
         let prev_turn_player = self.state.turn_state.player;
         let game_over = self.state.take_turn(action.clone())?;
         self.actions.push((acting_player, action));
@@ -102,11 +91,7 @@ impl AcquireAPI {
         let wrapped_to_player_zero =
             !self.game_over && prev_turn_player != 0 && self.state.turn_state.player == 0;
         if wrapped_to_player_zero || self.game_over {
-            self.round_scores.push(
-                (0..self.player_ids.len())
-                    .map(|i| self.state.player_value(i))
-                    .collect(),
-            );
+            self.round_scores.push(self.state.player_values());
         }
         // Notify all human players of the action.
         for idx in self.human_player_idxs() {
@@ -115,15 +100,14 @@ impl AcquireAPI {
         Ok(())
     }
     fn human_player_idxs(&self) -> impl Iterator<Item = usize> + '_ {
-        self.agents.iter().enumerate().filter_map(
-            |(idx, agent)| {
-                if agent.is_none() { Some(idx) } else { None }
-            },
-        )
+        self.agents
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, agent)| agent.is_none().then_some(idx))
     }
     fn process_agents(&mut self, notice_cb: &mut dyn FnMut(&str, &str)) -> Result<()> {
         while !self.game_over
-            && let Some(ai) = &self.agents[self.curr_player_idx()]
+            && let Some(ai) = &self.agents[self.state.current_player()]
         {
             let action = ai.choose_action(&self.state);
             self.do_action(action, notice_cb)?;
@@ -153,7 +137,7 @@ impl GameAPI for AcquireAPI {
         let state = GameState::new(players.len(), &mut rng, chain_names);
         let player_ids = players.iter().map(|p| p.id.clone()).collect();
         let agents = players.iter().map(|p| p.level.map(create_agent)).collect();
-        let initial_scores = (0..players.len()).map(|i| state.player_value(i)).collect();
+        let initial_scores = state.player_values();
         Ok(Self {
             state,
             player_ids,
@@ -229,12 +213,14 @@ impl GameAPI for AcquireAPI {
     }
 
     fn current_player_id(&self) -> &str {
-        self.player_ids[self.curr_player_idx()].as_str()
+        self.player_ids[self.state.current_player()].as_str()
     }
 
     fn player_scores(&self) -> Vec<i32> {
-        (0..self.player_ids.len())
-            .map(|i| self.state.player_value(i) as i32)
+        self.state
+            .player_values()
+            .into_iter()
+            .map(|v| v as i32)
             .collect()
     }
 }
@@ -242,8 +228,7 @@ impl GameAPI for AcquireAPI {
 #[test]
 fn exercise_api() {
     let players = vec![PlayerInfo::human("foo"), PlayerInfo::ai("bot", 1, 5)];
-    let mut game: AcquireAPI =
-        GameAPI::init(&players, Some(r#"{"named_layout": "first"}"#)).unwrap();
+    let mut game: AcquireAPI = GameAPI::init(&players, None).unwrap();
     let mut num_notices = 0;
     game.start(1234, &mut |id, msg| {
         assert_eq!(id, "foo");
@@ -291,7 +276,11 @@ fn round_scores_recorded_on_round_wrap_and_game_over() {
 
     let fs_json = game.final_state().unwrap();
     let fs: FinalState = serde_json::from_str(&fs_json).unwrap();
-    let final_scores: Vec<usize> = game.player_scores().into_iter().map(|s| s as usize).collect();
+    let final_scores: Vec<usize> = game
+        .player_scores()
+        .into_iter()
+        .map(|s| s as usize)
+        .collect();
     assert!(fs.round_scores.len() >= 2);
     assert_eq!(fs.round_scores.last().unwrap(), &final_scores);
 }
@@ -331,7 +320,7 @@ fn round_scores_recorded_when_player_zero_skips_place_tile() {
         vec![p0, p1],
         TurnState {
             player: 1,
-            phase: TurnPhase::BuyStock([25; game::MAX_NUM_CHAINS]),
+            phase: game::TurnPhase::BuyStock([25; game::MAX_NUM_CHAINS]),
         },
         vec![],
     );
@@ -339,6 +328,9 @@ fn round_scores_recorded_when_player_zero_skips_place_tile() {
     game.process_action(r#"{"BuyStock": [0,0,0,0,0,0,0]}"#, &mut |_, _| {})
         .unwrap();
     assert_eq!(game.state.turn_state.player, 0);
-    assert!(matches!(game.state.turn_state.phase, TurnPhase::BuyStock(_)));
+    assert!(matches!(
+        game.state.turn_state.phase,
+        game::TurnPhase::BuyStock(_)
+    ));
     assert_eq!(game.round_scores.len(), before + 1);
 }

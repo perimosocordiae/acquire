@@ -26,13 +26,13 @@ fn main() {
     let mut rng = rand::rng();
 
     let num_players = args.agents.len();
+    let agents: Vec<_> = args
+        .agents
+        .iter()
+        .map(|&i| agent::create_agent_by_index(i))
+        .collect();
     for game_idx in 0..args.games {
         let mut game = GameState::new(num_players, &mut rng, chain_names.clone());
-        let agents = args
-            .agents
-            .iter()
-            .map(|&i| agent::create_agent_by_index(i))
-            .collect::<Vec<_>>();
         loop {
             let ai = &agents[player_idx(&game)];
             let action = ai.choose_action(&game);
