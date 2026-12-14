@@ -3,8 +3,8 @@ use rand::Rng;
 use rand::seq::{IndexedRandom, IteratorRandom};
 
 use crate::game::{
-    BUY_LIMIT, GameState, MAX_NUM_CHAINS, SAFE_CHAIN_SIZE, TileEffect, TurnAction, TurnPhase,
-    calculate_bonuses_into, chain_stock_price, is_endgame_sizes,
+    BUY_LIMIT, GameState, MAX_NUM_CHAINS, SAFE_CHAIN_SIZE, SpatialMetrics, TileEffect, TurnAction,
+    TurnPhase, calculate_bonuses_into, chain_stock_price, is_endgame_sizes,
 };
 
 const NUM_AGENTS: usize = 7;
@@ -470,6 +470,166 @@ fn eval_merger_winner(
     my_gain - opp_weight * max_opp_gain
 }
 
+/// Per-opponent threat weights based on overall projected net worth.
+/// The leading rival gets weight `1.0`; players far behind are discounted (floor `0.35`).
+fn opponent_threat_weights(game: &GameState, me: usize) -> Vec<f64> {
+    let n = game.players.len();
+    if n <= 2 {
+        return vec![1.0; n];
+    }
+    let vals = projected_values(game, game.board.chain_sizes());
+    let max_opp = vals
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != me)
+        .map(|(_, &v)| v)
+        .max()
+        .unwrap_or(0) as f64;
+    (0..n)
+        .map(|i| {
+            if i == me {
+                0.0
+            } else {
+                let gap = (max_opp - vals[i] as f64).max(0.0);
+                (1.0 / (1.0 + gap / 8000.0)).max(0.35)
+            }
+        })
+        .collect()
+}
+
+/// Leader-weighted bonus swing when `me` changes share count in `chain` from `base_shares`
+/// to `base_shares + extra` (using arbitrary `stock_price` and `opp_weights`).
+fn weighted_bonus_swing(
+    game: &GameState,
+    me: usize,
+    chain: usize,
+    stock_price: usize,
+    base_my_shares: usize,
+    extra: usize,
+    opp_weights: &[f64],
+) -> f64 {
+    if extra == 0 || stock_price == 0 {
+        return 0.0;
+    }
+    let n = game.players.len();
+    let mut counts = vec![0; n];
+    for (i, p) in game.players.iter().enumerate() {
+        counts[i] = p.stocks[chain];
+    }
+    counts[me] = base_my_shares;
+    let mut before = vec![0; n];
+    calculate_bonuses_into(&counts, stock_price, &mut before);
+
+    counts[me] = base_my_shares + extra;
+    let mut after = vec![0; n];
+    calculate_bonuses_into(&counts, stock_price, &mut after);
+
+    let my_delta = after[me] as f64 - before[me] as f64;
+    let max_opp_before = before
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != me)
+        .map(|(i, &v)| opp_weights[i] * v as f64)
+        .fold(0.0_f64, f64::max);
+    let max_opp_after = after
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != me)
+        .map(|(i, &v)| opp_weights[i] * v as f64)
+        .fold(0.0_f64, f64::max);
+    let sum_opp_delta: f64 = (0..n)
+        .filter(|&i| i != me)
+        .map(|i| opp_weights[i] * (before[i] as f64 - after[i] as f64))
+        .sum();
+    let denom = ((n - 1) as f64).max(1.0);
+    my_delta + 0.75 * (max_opp_before - max_opp_after) + 0.25 * (sum_opp_delta / denom)
+}
+
+/// Leader-weighted merger evaluation: weights each opponent by overall game threat
+/// (`opp_weights`) and also returns `me`'s immediate cash bonus.
+fn eval_merger_winner_weighted(
+    game: &GameState,
+    me: usize,
+    winner: usize,
+    merging_chains: &[usize],
+    added_hotels: usize,
+    opp_weights: &[f64],
+) -> (f64, usize) {
+    let sizes = game.board.chain_sizes();
+    let mut winner_new_size = sizes[winner] + added_hotels;
+    let mut my_gain = 0.0;
+    let mut my_cash_bonus = 0usize;
+    let mut opp_gains = vec![0.0; game.players.len()];
+
+    for &c in merging_chains {
+        if c == winner {
+            continue;
+        }
+        winner_new_size += sizes[c];
+        let loser_price = chain_stock_price(c, sizes[c]);
+        let bonuses = bonuses_with_delta(game, c, loser_price, me, 0);
+        for (i, &b) in bonuses.iter().enumerate() {
+            if i == me {
+                my_gain += b as f64;
+                my_cash_bonus += b;
+            } else {
+                opp_gains[i] += b as f64;
+            }
+        }
+    }
+
+    let winner_old_price = chain_stock_price(winner, sizes[winner]);
+    let winner_new_price = chain_stock_price(winner, winner_new_size);
+    let price_diff = winner_new_price as f64 - winner_old_price as f64;
+
+    for (i, p) in game.players.iter().enumerate() {
+        let delta = p.stocks[winner] as f64 * price_diff;
+        if i == me {
+            my_gain += delta;
+        } else {
+            opp_gains[i] += delta;
+        }
+    }
+
+    let mut avail_market = game.market_shares(winner);
+    for &c in merging_chains {
+        if c == winner {
+            continue;
+        }
+        let loser_price = chain_stock_price(c, sizes[c]);
+        let my_loser = game.players[me].stocks[c];
+        if winner_new_price > 2 * loser_price && avail_market > 0 {
+            let tradable_pairs = (my_loser / 2).min(avail_market);
+            my_gain += tradable_pairs as f64 * (winner_new_price - 2 * loser_price) as f64;
+            avail_market -= tradable_pairs;
+        }
+    }
+
+    let winner_bonuses_after = bonuses_with_delta(game, winner, winner_new_price, me, 0);
+    let winner_bonuses_before = bonuses_with_delta(game, winner, winner_old_price, me, 0);
+    let bonus_weight = if winner_new_size >= SAFE_CHAIN_SIZE {
+        0.80
+    } else {
+        0.35
+    };
+    my_gain += bonus_weight * (winner_bonuses_after[me] as f64 - winner_bonuses_before[me] as f64);
+    for (i, og) in opp_gains.iter_mut().enumerate() {
+        if i != me {
+            *og +=
+                bonus_weight * (winner_bonuses_after[i] as f64 - winner_bonuses_before[i] as f64);
+        }
+    }
+
+    let max_weighted_opp = opp_gains
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != me)
+        .map(|(i, &v)| opp_weights[i] * v)
+        .fold(0.0_f64, f64::max);
+
+    (my_gain - max_weighted_opp, my_cash_bonus)
+}
+
 /// Evaluate the endgame impact if a tile results in `next_sizes`.
 fn endgame_score_adjustment(
     game: &GameState,
@@ -594,7 +754,21 @@ impl Agent for BuilderAgent {
                                 + added as f64
                                 + game.players[me].stocks[chain] as f64 * 0.5
                         }
-                        TileEffect::MergeChains { .. } => 8.0 + neighbors * 2.0,
+                        TileEffect::MergeChains {
+                            winners, chains, ..
+                        } => {
+                            // Avoid triggering mergers when holding 0 shares in all losing chains.
+                            let my_loser_shares: usize = chains
+                                .iter()
+                                .filter(|&&c| winners.len() > 1 || c != winners[0])
+                                .map(|&c| game.players[me].stocks[c])
+                                .sum();
+                            if my_loser_shares == 0 {
+                                -50.0
+                            } else {
+                                12.0 + neighbors * 2.0 + my_loser_shares as f64 * 4.0
+                            }
+                        }
                     }
                 });
                 TurnAction::PlaceTile(best)
@@ -717,9 +891,9 @@ impl Agent for SpeculatorAgent {
                                 next[w] = w_size;
                                 let eg = endgame_score_adjustment(game, me, &next) * 0.5;
                                 let base =
-                                    eval_merger_winner(game, me, w, &chains, added_hotels, 0.25);
+                                    eval_merger_winner(game, me, w, &chains, added_hotels, 0.1);
                                 best_m =
-                                    best_m.max(400.0 + my_loser_shares as f64 * 120.0 + base + eg);
+                                    best_m.max(450.0 + my_loser_shares as f64 * 140.0 + base + eg);
                             }
                             best_m
                         }
@@ -763,11 +937,11 @@ impl Agent for SpeculatorAgent {
                 let loser_price = game.stock_price(loser_idx) as f64;
                 let winner_price = game.stock_price(*winner_idx) as f64;
                 let syn = analyze_hand_synergy(game, me);
-                // Early/mid game: value keeping defunct shares (betting on re-founding!).
-                let keep_val = if progress < 0.65 {
-                    let tier_bonus = (2 - chain_tier(loser_idx)) as f64 * 60.0;
-                    let found_bonus = if syn.can_found { 180.0 } else { 0.0 };
-                    (loser_price * (1.25 - progress) + tier_bonus + found_bonus).max(0.0)
+                // Early/mid game: enthusiastically keeps defunct shares hoping to re-found them.
+                let keep_val = if progress < 0.72 {
+                    let tier_bonus = (2 - chain_tier(loser_idx)) as f64 * 80.0;
+                    let found_bonus = if syn.can_found { 220.0 } else { 0.0 };
+                    (loser_price * (1.35 - progress) + tier_bonus + found_bonus).max(0.0)
                 } else {
                     0.0
                 };
@@ -795,7 +969,7 @@ impl Agent for SpeculatorAgent {
                         }
                         let price = game.stock_price(c) as f64;
                         let pos = ChainPosition::analyze(game, me, c);
-                        let bonus_gain = relative_bonus_swing(game, me, c, pos.price, qty, 0.2);
+                        let bonus_gain = relative_bonus_swing(game, me, c, pos.price, qty, 0.05);
                         // High bonus-to-cost ROI preference: loves cheap unsafe chains!
                         let cheap_mult = if !pos.is_safe() {
                             (1000.0 / price.max(200.0)).min(3.5)
@@ -1054,8 +1228,8 @@ impl Agent for TycoonAgent {
                                 next[w] = w_size;
                                 let eg = endgame_score_adjustment(game, me, &next);
                                 let val =
-                                    eval_merger_winner(game, me, w, &chains, added_hotels, 0.5);
-                                let tier_boost = chain_tier(w) as f64 * 120.0;
+                                    eval_merger_winner(game, me, w, &chains, added_hotels, 0.25);
+                                let tier_boost = chain_tier(w) as f64 * 220.0;
                                 best_m = best_m.max(val + tier_boost + eg);
                             }
                             best_m
@@ -1103,11 +1277,11 @@ impl Agent for TycoonAgent {
                             return -1e9;
                         }
                         let traded = trade / 2;
-                        let cash_val = sell as f64 * loser_price;
-                        let stock_val = traded as f64 * (winner_price as f64 + 120.0 * winner_tier);
+                        let cash_val = sell as f64 * loser_price * 0.9;
+                        let stock_val = traded as f64 * (winner_price as f64 + 200.0 * winner_tier);
                         let bonus_gain =
-                            relative_bonus_swing(game, me, *winner_idx, winner_price, traded, 0.5)
-                                * 0.7;
+                            relative_bonus_swing(game, me, *winner_idx, winner_price, traded, 0.3)
+                                * 0.6;
                         cash_val + stock_val + bonus_gain
                     },
                 );
@@ -1115,6 +1289,8 @@ impl Agent for TycoonAgent {
             }
             TurnPhase::BuyStock(buyable) => {
                 let cash = game.players[me].cash;
+                let has_higher_tier =
+                    (2..MAX_NUM_CHAINS).any(|c| buyable[c] > 0 && game.stock_price(c) <= cash);
                 let order = best_buy_order(game, buyable, cash, |order, cost| {
                     let mut score = 0.0;
                     let mut distinct_chains = 0;
@@ -1126,42 +1302,44 @@ impl Agent for TycoonAgent {
                         let pos = ChainPosition::analyze(game, me, c);
                         let new_shares = pos.my_shares + qty;
                         let tier = chain_tier(c) as f64;
-                        let bonus_gain = relative_bonus_swing(game, me, c, pos.price, qty, 0.5);
-                        // Loves luxury chains, safe chains, and locking majorities!
-                        let tier_pref = qty as f64 * (80.0 + tier * 160.0);
+                        let bonus_gain = relative_bonus_swing(game, me, c, pos.price, qty, 0.25);
+                        // Stubbornly favors luxury Tier 2/3 empires; shuns cheap Tier 1 chains!
+                        let tier_pref = if chain_tier(c) == 0 && has_higher_tier {
+                            -(qty as f64) * 350.0
+                        } else {
+                            qty as f64 * (100.0 + tier * 260.0)
+                        };
                         let safe_pref = if pos.is_safe() {
-                            qty as f64 * 120.0
+                            qty as f64 * 160.0
                         } else {
                             0.0
                         };
                         let lock_bonus = if !pos.is_locked_majority(pos.my_shares)
                             && pos.is_locked_majority(new_shares)
                         {
-                            900.0 + tier * 250.0
+                            950.0 + tier * 300.0
                         } else if new_shares > pos.opp_best && pos.my_shares <= pos.opp_best {
-                            500.0
+                            450.0
                         } else if !pos.opp_locked_majority(new_shares) && new_shares <= pos.opp_best
                         {
-                            // Building toward taking majority!
-                            qty as f64 * 110.0
+                            qty as f64 * 100.0
                         } else if pos.is_locked_majority(pos.my_shares) {
-                            // Already locked — don't overbuy.
-                            -(qty as f64) * 200.0
+                            -(qty as f64) * 180.0
                         } else {
                             0.0
                         };
-                        score += bonus_gain * 0.75 + tier_pref + safe_pref + lock_bonus;
+                        score += bonus_gain * 0.65 + tier_pref + safe_pref + lock_bonus;
                     }
-                    // Prefers concentrating into 1 chain over spreading thin.
+                    // Strongly prefers concentrating into 1 empire over diversifying.
                     if distinct_chains == 1 && cost > 0 {
-                        score += 120.0;
+                        score += 200.0;
                     }
                     let rem_cash = (cash - cost) as f64;
-                    let reserve = 500.0 * (1.0 - progress);
+                    let reserve = 350.0 * (1.0 - progress);
                     if rem_cash < reserve {
-                        score -= (reserve - rem_cash) * 0.4;
+                        score -= (reserve - rem_cash) * 0.35;
                     }
-                    score - cost as f64 * 0.12
+                    score - cost as f64 * 0.10
                 });
                 TurnAction::BuyStock(order)
             }
@@ -1373,67 +1551,81 @@ impl Agent for SharkAgent {
 }
 
 // ---------------------------------------------------------------------------
-// 7. StrategistAgent — Phase-aware relative-margin evaluator
+// 7. StrategistAgent — Spatial board vision, coupled tile+buy lookahead,
+//    buy-first-merge-next retention, and overall-leader targeting
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct StrategistAgent;
 impl StrategistAgent {
-    /// Expected marginal value of adding `extra` shares of `chain` for `me`.
-    fn position_equity(
+    /// Expected marginal value of adding `extra` shares of `chain` for `me`
+    /// under hypothetical `chain_size`, `market_avail`, and `base_my_shares`.
+    #[allow(clippy::too_many_arguments)]
+    fn position_equity_at(
         game: &GameState,
         me: usize,
         chain: usize,
+        chain_size: usize,
+        market_avail: usize,
+        base_my_shares: usize,
         extra: usize,
         syn: &HandSynergy,
+        spatial: &SpatialMetrics,
+        opp_weights: &[f64],
         progress: f64,
     ) -> f64 {
-        let pos = ChainPosition::analyze(game, me, chain);
-        let new_shares = pos.my_shares + extra;
-        let price = pos.price;
-        if price == 0 {
+        if chain_size == 0 || extra == 0 {
             return 0.0;
         }
+        let price = chain_stock_price(chain, chain_size);
+        let pos = ChainPosition::analyze(game, me, chain);
+        let new_shares = base_my_shares + extra;
+        let is_safe = chain_size >= SAFE_CHAIN_SIZE;
         let share_cost = (extra * price) as f64;
-        let opp_w = if game.players.len() == 2 { 1.0 } else { 0.9 };
 
-        // 1. Exact relative bonus swing (self bonus gain + rival bonus reduction).
-        let bonus_swing = relative_bonus_swing(game, me, chain, price, extra, opp_w);
-        let realization = if pos.is_safe() {
-            0.90 + 0.10 * progress
+        // 1. Leader-weighted bonus swing (self gain + denying overall contenders).
+        let bonus_swing =
+            weighted_bonus_swing(game, me, chain, price, base_my_shares, extra, opp_weights);
+
+        // Realization probability informed by BOTH own hand AND spatial merge-trigger squares!
+        let spatial_merge_prob = (spatial.merge_loser_triggers[chain] as f64 * 0.09).min(0.27);
+        let hand_merge_boost = (syn.merge_loser[chain] * 0.28).min(0.32);
+        let realization = if is_safe {
+            0.92 + 0.08 * progress
         } else {
-            let merger_boost = (syn.merge_loser[chain] * 0.28).min(0.30);
-            0.78 + merger_boost
+            (0.72 + spatial_merge_prob + hand_merge_boost).min(1.12)
         };
 
-        // 2. Capital efficiency (ROI): favors cheap high-ROI bonus flips early/mid game.
+        // 2. Capital efficiency (ROI): early/mid game, cheap high-ROI bonus flips compound!
         let roi_bonus = if bonus_swing > 0.0 && share_cost > 0.0 {
-            let roi = (bonus_swing / share_cost).min(12.0);
-            roi * 130.0 * (1.0 - 0.50 * progress)
+            let roi = (bonus_swing / share_cost).min(14.0);
+            roi * 145.0 * (1.0 - 0.50 * progress)
         } else {
             0.0
         };
 
-        // 3. Cushion & trajectory credit toward contested 1st/2nd place.
+        // 3. Trajectory & lock credit toward contested 1st/2nd place.
+        //    Don't waste early cash padding a lead past opp_best + 1 unless it permanently locks
+        //    majority; keep cash liquid to win contested chains or counter-buy later.
         let mut strategic = 0.0;
         let unit_bonus = (price * 5) as f64;
-        if !pos.is_locked_majority(pos.my_shares) {
-            if pos.is_locked_majority(new_shares) {
+        let already_locked = base_my_shares > pos.opp_best + market_avail;
+        let newly_locked = new_shares > pos.opp_best + market_avail.saturating_sub(extra);
+        let opp_locked_1st = pos.opp_best > new_shares + market_avail.saturating_sub(extra);
+        let opp_locked_2nd = pos.opp_second > new_shares + market_avail.saturating_sub(extra);
+
+        if !already_locked {
+            if newly_locked {
                 strategic += unit_bonus * 0.30;
-            } else if new_shares > pos.opp_best {
-                // Modest credit for a 1-2 share cushion; strongly penalize overbuying beyond lead + 2.
-                let old_lead = pos.my_shares.saturating_sub(pos.opp_best);
-                let new_lead = new_shares - pos.opp_best;
-                let useful_gain = new_lead.min(2).saturating_sub(old_lead.min(2));
-                let excess = new_lead.saturating_sub(2) - old_lead.saturating_sub(2);
-                strategic += useful_gain as f64 * unit_bonus * 0.06;
-                strategic -= excess as f64 * (price as f64) * 0.45;
-            } else if !pos.opp_locked_majority(new_shares) {
+            } else if new_shares > pos.opp_best + 1 {
+                let excess = new_shares - (pos.opp_best + 1).max(base_my_shares);
+                strategic -= excess as f64 * (price as f64) * (0.40 * (1.0 - 0.5 * progress));
+            } else if !opp_locked_1st && new_shares <= pos.opp_best {
                 let gap = pos.opp_best - new_shares;
                 if gap <= 3 {
                     strategic += extra as f64 * unit_bonus * (0.14 / (gap as f64 + 1.0));
                 }
-            } else if !pos.opp_locked_second(new_shares) && new_shares <= pos.opp_second {
+            } else if !opp_locked_2nd && new_shares <= pos.opp_second {
                 let gap = pos.opp_second - new_shares;
                 if gap <= 2 {
                     strategic += extra as f64 * unit_bonus * (0.10 / (gap as f64 + 1.0));
@@ -1441,27 +1633,203 @@ impl StrategistAgent {
             }
         }
 
-        // 4. Hand-board synergy (own tiles can trigger a favorable merger or price jump).
-        let hand_val = extra as f64
-            * (syn.merge_loser[chain] * (price as f64 * 0.75) + syn.grow[chain] * 110.0);
-
-        // 5. Mild appreciation for small unsafe chains when still contesting bonuses.
-        let appreciation = if pos.size <= 5 && pos.my_shares <= pos.opp_best + 2 {
-            extra as f64 * (110.0 * (1.0 - 0.6 * progress))
+        // 4. Spatial merge-arbitrage & growth appreciation (when not already padding a lead).
+        let spatial_arb = if !is_safe && base_my_shares <= pos.opp_best + 1 {
+            extra as f64 * spatial.merge_arb_triggers[chain].min(2.5) * 70.0
+        } else {
+            0.0
+        };
+        let growth_room = (spatial.grow_triggers[chain] as f64 / 6.0).clamp(0.25, 1.2);
+        let appreciation = if chain_size <= 5 && base_my_shares <= pos.opp_best {
+            extra as f64 * (95.0 * growth_room * (1.0 - 0.55 * progress))
         } else {
             0.0
         };
 
+        // 5. Hand-board insider-trading synergy.
+        let hand_val = extra as f64
+            * (syn.merge_loser[chain] * (price as f64 * 0.80) + syn.grow[chain] * 100.0);
+
         // 6. Dead-buy penalty if already locked majority or locked out of both 1st and 2nd.
-        let dead_penalty = if pos.is_locked_majority(pos.my_shares)
-            || (pos.opp_locked_majority(new_shares) && pos.opp_locked_second(new_shares))
-        {
+        let dead_penalty = if already_locked || (opp_locked_1st && opp_locked_2nd) {
             -share_cost * (0.75 - 0.25 * progress)
         } else {
             0.0
         };
 
-        bonus_swing * realization + roi_bonus + strategic + appreciation + hand_val + dead_penalty
+        bonus_swing * realization
+            + roi_bonus
+            + strategic
+            + spatial_arb
+            + appreciation
+            + hand_val
+            + dead_penalty
+    }
+
+    /// Evaluate the optimal `BuyStock` order and its score under a hypothetical post-tile state.
+    #[allow(clippy::too_many_arguments)]
+    fn solve_buy_stock(
+        game: &GameState,
+        me: usize,
+        sizes: &[usize; MAX_NUM_CHAINS],
+        market: &[usize; MAX_NUM_CHAINS],
+        my_stocks: &[usize; MAX_NUM_CHAINS],
+        cash: usize,
+        syn: &HandSynergy,
+        spatial: &SpatialMetrics,
+        opp_weights: &[f64],
+        progress: f64,
+    ) -> ([usize; MAX_NUM_CHAINS], f64) {
+        let mut active_chains = [0usize; MAX_NUM_CHAINS];
+        let mut prices = [0usize; MAX_NUM_CHAINS];
+        let mut num_active = 0;
+        for c in 0..MAX_NUM_CHAINS {
+            if sizes[c] > 1 && market[c] > 0 {
+                let price = chain_stock_price(c, sizes[c]);
+                if price <= cash {
+                    active_chains[num_active] = c;
+                    prices[num_active] = price;
+                    num_active += 1;
+                }
+            }
+        }
+
+        let target_reserve = 1050.0 * (1.0 - progress).powf(1.2);
+        let cash_cost_rate = 0.28 * (1.0 - 0.85 * progress);
+
+        let score_order = |order: &[usize; MAX_NUM_CHAINS], cost: usize| -> f64 {
+            let mut value = 0.0;
+            for (c, &qty) in order.iter().enumerate() {
+                if qty == 0 {
+                    continue;
+                }
+                value += Self::position_equity_at(
+                    game,
+                    me,
+                    c,
+                    sizes[c],
+                    market[c],
+                    my_stocks[c],
+                    qty,
+                    syn,
+                    spatial,
+                    opp_weights,
+                    progress,
+                );
+            }
+            let rem_cash = (cash - cost) as f64;
+            let liquidity_penalty = if rem_cash < target_reserve {
+                (target_reserve - rem_cash) * (0.60 * (1.0 - progress))
+            } else {
+                0.0
+            };
+            value - cost as f64 * cash_cost_rate - liquidity_penalty
+        };
+
+        let mut best_order = [0; MAX_NUM_CHAINS];
+        let mut best_score = score_order(&best_order, 0);
+        let mut order = [0; MAX_NUM_CHAINS];
+
+        #[allow(clippy::too_many_arguments)]
+        fn dfs<F: Fn(&[usize; MAX_NUM_CHAINS], usize) -> f64>(
+            start: usize,
+            left: usize,
+            cost: usize,
+            cash: usize,
+            active: &[usize],
+            prices: &[usize],
+            market: &[usize; MAX_NUM_CHAINS],
+            order: &mut [usize; MAX_NUM_CHAINS],
+            best_order: &mut [usize; MAX_NUM_CHAINS],
+            best_score: &mut f64,
+            score_order: &F,
+        ) {
+            if left == 0 {
+                return;
+            }
+            for i in start..active.len() {
+                let c = active[i];
+                let price = prices[i];
+                if order[c] < market[c] && cost + price <= cash {
+                    order[c] += 1;
+                    let new_cost = cost + price;
+                    let score = score_order(order, new_cost);
+                    if score > *best_score {
+                        *best_score = score;
+                        *best_order = *order;
+                    }
+                    dfs(
+                        i,
+                        left - 1,
+                        new_cost,
+                        cash,
+                        active,
+                        prices,
+                        market,
+                        order,
+                        best_order,
+                        best_score,
+                        score_order,
+                    );
+                    order[c] -= 1;
+                }
+            }
+        }
+
+        dfs(
+            0,
+            BUY_LIMIT,
+            0,
+            cash,
+            &active_chains[..num_active],
+            &prices[..num_active],
+            market,
+            &mut order,
+            &mut best_order,
+            &mut best_score,
+            &score_order,
+        );
+        (best_order, best_score)
+    }
+
+    /// Estimate the upside of holding a merger tile for 1 turn so we can buy shares
+    /// of its losing chain(s) first, discounted by the risk an opponent merges it first.
+    fn premature_merge_cost(
+        game: &GameState,
+        me: usize,
+        winner: usize,
+        chains: &[usize],
+        spatial: &SpatialMetrics,
+        opp_weights: &[f64],
+    ) -> f64 {
+        let my_cash = game.players[me].cash;
+        let sizes = game.board.chain_sizes();
+        let mut best_hold_upside = 0.0_f64;
+
+        for &c in chains {
+            if c == winner {
+                continue;
+            }
+            let price = chain_stock_price(c, sizes[c]);
+            let avail = game.market_shares(c);
+            if price == 0 || avail == 0 || price > my_cash {
+                continue;
+            }
+            let max_buy = (my_cash / price).min(BUY_LIMIT).min(avail);
+            let base_shares = game.players[me].stocks[c];
+            let extra_swing =
+                weighted_bonus_swing(game, me, c, price, base_shares, max_buy, opp_weights);
+            if extra_swing < 1000.0 {
+                continue;
+            }
+            // If `spatial.merge_loser_triggers[c] <= 1`, our tile is the ONLY square that
+            // can trigger this merger — holding it for 1 turn is virtually risk-free!
+            let other_triggers = spatial.merge_loser_triggers[c].saturating_sub(1) as f64;
+            let survival_prob = 1.0 / (1.0 + 0.55 * other_triggers);
+            let net_upside = (extra_swing - (max_buy * price) as f64 * 0.25) * survival_prob;
+            best_hold_upside = best_hold_upside.max(net_upside);
+        }
+        best_hold_upside
     }
 }
 
@@ -1469,21 +1837,65 @@ impl Agent for StrategistAgent {
     fn choose_action(&self, game: &GameState) -> TurnAction {
         let me = game.current_player();
         let progress = game_progress(game);
-        let opp_w = if game.players.len() == 2 { 1.0 } else { 0.9 };
+        let opp_weights = opponent_threat_weights(game, me);
 
         match &game.turn_state.phase {
             TurnPhase::PlaceTile(tile_inds) => {
                 let my_tiles = &game.players[me].tiles;
                 let sizes = game.board.chain_sizes();
                 let my_cash = game.players[me].cash;
+                let my_stocks = game.players[me].stocks;
+                let mut base_market = [0; MAX_NUM_CHAINS];
+                for (c, slot) in base_market.iter_mut().enumerate() {
+                    *slot = game.market_shares(c);
+                }
+                let spatial = game.board.spatial_metrics();
+                let syn = analyze_hand_synergy(game, me);
                 let base_vals = projected_values(game, sizes);
                 let base_margin = margin_vs_best_opponent(&base_vals, me);
-                let cash_mult = 1.25 - 0.25 * progress;
+                let cash_mult = 1.24 - 0.24 * progress;
+
+                // Baseline follow-up BuyStock score (if board & cash stay unchanged).
+                let (_, base_buy_score) = Self::solve_buy_stock(
+                    game,
+                    me,
+                    sizes,
+                    &base_market,
+                    &my_stocks,
+                    my_cash,
+                    &syn,
+                    &spatial,
+                    &opp_weights,
+                    progress,
+                );
+
+                // Check whether we have a non-merging waiting tile so holding a merger tile is viable.
+                let has_waiting_tile = tile_inds.iter().any(|&i| {
+                    !matches!(
+                        game.board.tile_effect(my_tiles[i]),
+                        TileEffect::MergeChains { .. }
+                    )
+                });
 
                 let best = pick_best(tile_inds, |idx| {
                     let tile = my_tiles[idx];
                     match game.board.tile_effect(tile) {
-                        TileEffect::LoneHotel => 25.0,
+                        TileEffect::LoneHotel => {
+                            // Spatial setup awareness: prefer spots near our own chains, avoid feeding rivals.
+                            let near_mask = game.board.chains_within_two(tile);
+                            let mut setup = 25.0;
+                            for c in 0..MAX_NUM_CHAINS {
+                                if (near_mask & (1 << c)) != 0 {
+                                    let pos = ChainPosition::analyze(game, me, c);
+                                    if pos.my_shares > pos.opp_best {
+                                        setup += 35.0;
+                                    } else if pos.opp_best > pos.my_shares {
+                                        setup -= 25.0;
+                                    }
+                                }
+                            }
+                            setup
+                        }
                         TileEffect::CreateChain { initial_size } => {
                             let mut best_found = f64::NEG_INFINITY;
                             for c in 0..MAX_NUM_CHAINS {
@@ -1491,45 +1903,95 @@ impl Agent for StrategistAgent {
                                     continue;
                                 }
                                 let price = chain_stock_price(c, initial_size);
-                                let free_val = if game.market_shares(c) > 0 {
+                                let mut next_sizes = *sizes;
+                                next_sizes[c] = initial_size;
+                                let mut next_market = base_market;
+                                let mut next_stocks = my_stocks;
+                                let free_val = if next_market[c] > 0 {
+                                    next_market[c] -= 1;
+                                    next_stocks[c] += 1;
                                     price as f64 * 1.45
                                 } else {
                                     0.0
                                 };
-                                let can_buy = (my_cash / price).min(BUY_LIMIT);
-                                let buy_synergy = can_buy as f64 * 90.0;
-                                let my_d = game.players[me].stocks[c] as f64;
-                                let opp_d =
-                                    game.players
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|&(i, _)| i != me)
-                                        .map(|(_, pl)| pl.stocks[c])
-                                        .max()
-                                        .unwrap_or(0) as f64;
-                                let dormant = (my_d - opp_w * opp_d * 1.3) * (price as f64 * 2.2);
-                                best_found = best_found.max(free_val + buy_synergy + dormant);
+                                let my_d = my_stocks[c] as f64;
+                                let opp_d = game
+                                    .players
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|&(i, _)| i != me)
+                                    .map(|(i, pl)| opp_weights[i] * pl.stocks[c] as f64)
+                                    .fold(0.0_f64, f64::max);
+                                let dormant = (my_d - opp_d * 1.3) * (price as f64 * 2.2);
+
+                                // Coupled BuyStock lookahead on the post-founding board!
+                                let (_, buy_score) = Self::solve_buy_stock(
+                                    game,
+                                    me,
+                                    &next_sizes,
+                                    &next_market,
+                                    &next_stocks,
+                                    my_cash,
+                                    &syn,
+                                    &spatial,
+                                    &opp_weights,
+                                    progress,
+                                );
+                                let buy_delta = (buy_score - base_buy_score) * 0.45;
+                                best_found = best_found.max(free_val + dormant + buy_delta);
                             }
                             best_found
                         }
                         TileEffect::GrowChain {
                             chain, new_size, ..
                         } => {
-                            let mut next = *sizes;
-                            next[chain] = new_size;
-                            let eg = endgame_score_adjustment(game, me, &next);
+                            let mut next_sizes = *sizes;
+                            next_sizes[chain] = new_size;
+                            let eg = endgame_score_adjustment(game, me, &next_sizes);
                             let old_p = chain_stock_price(chain, sizes[chain]) as f64;
                             let new_p = chain_stock_price(chain, new_size) as f64;
                             let pos = ChainPosition::analyze(game, me, chain);
-                            let stock_swing = (pos.my_shares as f64 - opp_w * pos.opp_best as f64)
-                                * (new_p - old_p);
+                            let max_opp_weighted = game
+                                .players
+                                .iter()
+                                .enumerate()
+                                .filter(|&(i, _)| i != me)
+                                .map(|(i, pl)| opp_weights[i] * pl.stocks[chain] as f64)
+                                .fold(0.0_f64, f64::max);
+                            let stock_swing =
+                                (pos.my_shares as f64 - max_opp_weighted) * (new_p - old_p);
                             let safe_swing = if !pos.is_safe() && new_size >= SAFE_CHAIN_SIZE {
                                 let b = bonuses_with_delta(game, chain, new_p as usize, me, 0);
-                                margin_vs_best_opponent(&b, me) * 0.55
+                                let max_opp_b = b
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|&(i, _)| i != me)
+                                    .map(|(i, &v)| opp_weights[i] * v as f64)
+                                    .fold(0.0_f64, f64::max);
+                                (b[me] as f64 - max_opp_b) * 0.55
                             } else {
                                 0.0
                             };
-                            eg + stock_swing + safe_swing
+                            // Coupled BuyStock lookahead (notices if growing raises the price of
+                            // a chain we were about to buy cheaply!).
+                            let buy_delta = if new_p != old_p {
+                                let (_, buy_score) = Self::solve_buy_stock(
+                                    game,
+                                    me,
+                                    &next_sizes,
+                                    &base_market,
+                                    &my_stocks,
+                                    my_cash,
+                                    &syn,
+                                    &spatial,
+                                    &opp_weights,
+                                    progress,
+                                );
+                                (buy_score - base_buy_score) * 0.45
+                            } else {
+                                0.0
+                            };
+                            eg + stock_swing + safe_swing + buy_delta
                         }
                         TileEffect::MergeChains {
                             winners,
@@ -1538,21 +2000,63 @@ impl Agent for StrategistAgent {
                         } => {
                             let mut best_m = f64::NEG_INFINITY;
                             for &w in &winners {
-                                let mut next = *sizes;
+                                let mut next_sizes = *sizes;
                                 let mut w_size = sizes[w] + added_hotels;
+                                let mut sell_cash_est = 0usize;
                                 for &c in &chains {
                                     if c != w {
                                         w_size += sizes[c];
-                                        next[c] = 0;
+                                        next_sizes[c] = 0;
+                                        sell_cash_est +=
+                                            my_stocks[c] * chain_stock_price(c, sizes[c]);
                                     }
                                 }
-                                next[w] = w_size;
-                                let eg = endgame_score_adjustment(game, me, &next);
-                                let val =
-                                    eval_merger_winner(game, me, w, &chains, added_hotels, opp_w)
-                                        * cash_mult;
+                                next_sizes[w] = w_size;
+                                let eg = endgame_score_adjustment(game, me, &next_sizes);
+                                let (val, cash_bonus) = eval_merger_winner_weighted(
+                                    game,
+                                    me,
+                                    w,
+                                    &chains,
+                                    added_hotels,
+                                    &opp_weights,
+                                );
+
+                                // Coupled BuyStock lookahead using post-merger cash & surviving chains!
+                                let post_cash = my_cash + cash_bonus + sell_cash_est;
+                                let (_, buy_score) = Self::solve_buy_stock(
+                                    game,
+                                    me,
+                                    &next_sizes,
+                                    &base_market,
+                                    &my_stocks,
+                                    post_cash,
+                                    &syn,
+                                    &spatial,
+                                    &opp_weights,
+                                    progress,
+                                );
+                                let buy_delta = (buy_score - base_buy_score) * 0.45;
+
+                                // "Buy first, merge next turn": if holding this merger tile 1 turn
+                                // lets us buy into the defunct chain first (especially if our tile is
+                                // the sole trigger!), discount merging prematurely.
+                                let hold_penalty = if eg == 0.0 && has_waiting_tile {
+                                    Self::premature_merge_cost(
+                                        game,
+                                        me,
+                                        w,
+                                        &chains,
+                                        &spatial,
+                                        &opp_weights,
+                                    ) * 0.55
+                                } else {
+                                    0.0
+                                };
+
                                 let catchup = if base_margin < -1500.0 { 120.0 } else { 0.0 };
-                                best_m = best_m.max(val + eg + catchup);
+                                best_m = best_m
+                                    .max(val * cash_mult + eg + buy_delta + catchup - hold_penalty);
                             }
                             best_m
                         }
@@ -1563,28 +2067,50 @@ impl Agent for StrategistAgent {
             TurnPhase::CreateChain(tile, chain_inds) => {
                 let init_size = 1 + game.board.num_neighbors(*tile);
                 let my_cash = game.players[me].cash;
+                let sizes = game.board.chain_sizes();
+                let my_stocks = game.players[me].stocks;
+                let mut base_market = [0; MAX_NUM_CHAINS];
+                for (c, slot) in base_market.iter_mut().enumerate() {
+                    *slot = game.market_shares(c);
+                }
+                let spatial = game.board.spatial_metrics();
+                let syn = analyze_hand_synergy(game, me);
+
                 let best = pick_best(chain_inds, |c| {
                     let price = chain_stock_price(c, init_size);
-                    let free_val = if game.market_shares(c) > 0 {
+                    let mut next_sizes = *sizes;
+                    next_sizes[c] = init_size;
+                    let mut next_market = base_market;
+                    let mut next_stocks = my_stocks;
+                    let free_val = if next_market[c] > 0 {
+                        next_market[c] -= 1;
+                        next_stocks[c] += 1;
                         price as f64 * 1.4
                     } else {
                         0.0
                     };
-                    // Prefer chains we can actually afford to buy 3 shares of; when cash-rich,
-                    // higher tier yields larger founder share & bonuses.
-                    let can_buy = (my_cash / price).min(BUY_LIMIT);
-                    let buy_synergy = can_buy as f64 * 160.0;
-                    let my_d = game.players[me].stocks[c] as f64;
+                    let my_d = my_stocks[c] as f64;
                     let opp_d = game
                         .players
                         .iter()
                         .enumerate()
                         .filter(|&(i, _)| i != me)
-                        .map(|(_, pl)| pl.stocks[c])
-                        .max()
-                        .unwrap_or(0) as f64;
-                    let dormant = (my_d - opp_w * opp_d * 1.4) * (price as f64 * 2.5);
-                    free_val + buy_synergy + dormant
+                        .map(|(i, pl)| opp_weights[i] * pl.stocks[c] as f64)
+                        .fold(0.0_f64, f64::max);
+                    let dormant = (my_d - opp_d * 1.4) * (price as f64 * 2.5);
+                    let (_, buy_score) = Self::solve_buy_stock(
+                        game,
+                        me,
+                        &next_sizes,
+                        &next_market,
+                        &next_stocks,
+                        my_cash,
+                        &syn,
+                        &spatial,
+                        &opp_weights,
+                        progress,
+                    );
+                    free_val + dormant + buy_score * 0.45
                 });
                 TurnAction::CreateChain(best)
             }
@@ -1593,7 +2119,7 @@ impl Agent for StrategistAgent {
                     return TurnAction::PickWinningChain(choices[0]);
                 }
                 let best = pick_best(choices, |w| {
-                    eval_merger_winner(game, me, w, merging_chains, 1, opp_w)
+                    eval_merger_winner_weighted(game, me, w, merging_chains, 1, &opp_weights).0
                 });
                 TurnAction::PickWinningChain(best)
             }
@@ -1608,8 +2134,17 @@ impl Agent for StrategistAgent {
                 let loser_price = game.stock_price(loser_idx) as f64;
                 let winner_price = game.stock_price(*winner_idx);
                 let syn = analyze_hand_synergy(game, me);
-                let cash_mult = 1.24 - 0.24 * progress;
                 let winner_pos = ChainPosition::analyze(game, me, *winner_idx);
+
+                // Active player gets an immediate BuyStock phase right after this merger!
+                let is_active = me == game.turn_state.player;
+                let active_liquidity_boost = if is_active && game.players[me].cash < 1800 {
+                    0.14 * (1.0 - progress)
+                } else {
+                    0.0
+                };
+                let cash_mult = 1.24 - 0.24 * progress + active_liquidity_boost;
+
                 let keep_val = if progress < 0.50 && syn.can_found {
                     loser_price * (1.15 - 0.5 * progress)
                 } else {
@@ -1623,8 +2158,15 @@ impl Agent for StrategistAgent {
                         let cash_val = sell as f64 * loser_price * cash_mult;
                         let stock_val = traded as f64 * winner_price as f64;
                         let bonus_val = if traded > 0 {
-                            relative_bonus_swing(game, me, *winner_idx, winner_price, traded, opp_w)
-                                * if winner_pos.is_safe() { 0.88 } else { 0.70 }
+                            weighted_bonus_swing(
+                                game,
+                                me,
+                                *winner_idx,
+                                winner_price,
+                                winner_pos.my_shares,
+                                traded,
+                                &opp_weights,
+                            ) * if winner_pos.is_safe() { 0.90 } else { 0.72 }
                         } else {
                             0.0
                         };
@@ -1637,25 +2179,19 @@ impl Agent for StrategistAgent {
             TurnPhase::BuyStock(buyable) => {
                 let cash = game.players[me].cash;
                 let syn = analyze_hand_synergy(game, me);
-                let target_reserve = 1100.0 * (1.0 - progress).powf(1.2);
-                let cash_cost_rate = 0.28 * (1.0 - 0.85 * progress);
-
-                let order = best_buy_order(game, buyable, cash, |order, cost| {
-                    let mut value = 0.0;
-                    for (c, &qty) in order.iter().enumerate() {
-                        if qty == 0 {
-                            continue;
-                        }
-                        value += Self::position_equity(game, me, c, qty, &syn, progress);
-                    }
-                    let rem_cash = (cash - cost) as f64;
-                    let liquidity_penalty = if rem_cash < target_reserve {
-                        (target_reserve - rem_cash) * (0.60 * (1.0 - progress))
-                    } else {
-                        0.0
-                    };
-                    value - cost as f64 * cash_cost_rate - liquidity_penalty
-                });
+                let spatial = game.board.spatial_metrics();
+                let (order, _) = Self::solve_buy_stock(
+                    game,
+                    me,
+                    game.board.chain_sizes(),
+                    buyable,
+                    &game.players[me].stocks,
+                    cash,
+                    &syn,
+                    &spatial,
+                    &opp_weights,
+                    progress,
+                );
                 TurnAction::BuyStock(order)
             }
             TurnPhase::GameOver(_) => TurnAction::PlaceTile(0),
@@ -1865,5 +2401,58 @@ mod tests {
             StrategistAgent.choose_action(&game),
             TurnAction::PlaceTile(1)
         ));
+    }
+
+    #[test]
+    fn strategist_holds_sole_merger_tile_to_buy_first() {
+        // Chain 0 (size 2, $200) at (0,0)-(1,0) and Chain 1 (size 6, $600) at (0,2)-(5,2).
+        // The ONLY empty cell that merges Chain 0 into Chain 1 is (0,1) — wait, (1,1) also merges!
+        // Put Chain 0 at (0,0)-(0,1) and Chain 1 at (0,3)-(0,8) so ONLY (0,2) merges them!
+        let mut game = make_game();
+        game.turn_state.player = 0;
+        let mut board_json: serde_json::Value = serde_json::to_value(&game.board).unwrap();
+        let mut grid = vec![vec![0u8; 12]; 9];
+        grid[0][0] = 2; // Chain0
+        grid[0][1] = 2; // Chain0
+        grid[0][3..9].fill(3); // Chain1 (size 6)
+        board_json["grid"] = serde_json::json!(grid);
+        board_json["chain_sizes"] = serde_json::json!([2, 6, 0, 0, 0, 0, 0]);
+        game.board = serde_json::from_value(board_json).unwrap();
+
+        // Spatial scan confirms (0,2) is the sole merge trigger for Chain 0.
+        let metrics = game.board.spatial_metrics();
+        assert_eq!(metrics.merge_loser_triggers[0], 1);
+
+        // Opponent has 2 shares of Chain 0, Player 0 has 1 share + $6000 cash.
+        // Tile 0 = (0,2) merges now (giving Player 0 only minority = $1000 vs opp $2000).
+        // Tile 1 = (8,11) waits 1 turn so Player 0 can buy 3 cheap shares ($600) to steal
+        // majority ($2000) and then merge next turn!
+        game.players[0].stocks[0] = 1;
+        game.players[1].stocks[0] = 2;
+        game.players[0].tiles =
+            serde_json::from_value(serde_json::json!([[0, 2], [8, 11]])).unwrap();
+        game.turn_state.phase = TurnPhase::PlaceTile(vec![0, 1]);
+
+        assert!(
+            matches!(
+                StrategistAgent.choose_action(&game),
+                TurnAction::PlaceTile(1)
+            ),
+            "Strategist should hold sole merger tile to buy Chain 0 shares first"
+        );
+    }
+
+    #[test]
+    fn opponent_threat_weights_prioritize_leader() {
+        let mut game = make_game_with_players(4);
+        game.players[0].cash = 10_000;
+        game.players[1].cash = 25_000; // Leading rival
+        game.players[2].cash = 15_000; // Mid rival
+        game.players[3].cash = 2_000; // Trailing rival
+        let weights = opponent_threat_weights(&game, 0);
+        assert_eq!(weights[0], 0.0);
+        assert!((weights[1] - 1.0).abs() < 1e-9);
+        assert!(weights[1] > weights[2] && weights[2] > weights[3]);
+        assert!(weights[3] >= 0.35);
     }
 }

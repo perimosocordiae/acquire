@@ -173,6 +173,18 @@ pub(crate) enum TileEffect {
     },
 }
 
+/// Public spatial board metrics computed from empty cells on the 9x12 grid.
+#[derive(Debug, Default)]
+pub(crate) struct SpatialMetrics {
+    /// Number of empty cells that would merge chain `c` as a (possible) loser.
+    pub(crate) merge_loser_triggers: [usize; MAX_NUM_CHAINS],
+    /// Number of empty cells that would grow chain `c` without merging.
+    pub(crate) grow_triggers: [usize; MAX_NUM_CHAINS],
+    /// Number of empty cells that would merge `c` into a bigger chain with higher stock price
+    /// (weighted by approximate 2:1 arbitrage upside).
+    pub(crate) merge_arb_triggers: [f64; MAX_NUM_CHAINS],
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct BoardState {
     grid: [[GridCell; GRID_WIDTH]; GRID_HEIGHT],
@@ -211,6 +223,100 @@ impl BoardState {
     }
     pub(crate) fn chain_sizes(&self) -> &[usize; MAX_NUM_CHAINS] {
         &self.chain_sizes
+    }
+    pub(crate) fn spatial_metrics(&self) -> SpatialMetrics {
+        let mut metrics = SpatialMetrics::default();
+        for r in 0..GRID_HEIGHT {
+            for c in 0..GRID_WIDTH {
+                if self.grid[r][c] != GridCell::Empty {
+                    continue;
+                }
+                let neighbors = grid_neighbors(Tile(r, c), &self.grid);
+                if neighbors.is_empty() {
+                    continue;
+                }
+                let mut chain_mask = 0u8;
+                let mut lone_hotels = 0;
+                for &(_, cell) in neighbors.as_slice() {
+                    if let Some(idx) = cell.to_chain_index() {
+                        chain_mask |= 1 << idx;
+                    } else if cell == GridCell::Hotel {
+                        lone_hotels += 1;
+                    }
+                }
+                match chain_mask.count_ones() {
+                    0 => {}
+                    1 => {
+                        let idx = chain_mask.trailing_zeros() as usize;
+                        metrics.grow_triggers[idx] += 1;
+                    }
+                    _ => {
+                        // Skip permanently unplayable double-safe merges.
+                        let mut num_safe = 0;
+                        let mut max_size = 0;
+                        let mut sum_sizes = 1 + lone_hotels;
+                        for (i, &sz) in self.chain_sizes.iter().enumerate() {
+                            if (chain_mask & (1 << i)) != 0 {
+                                if sz >= SAFE_CHAIN_SIZE {
+                                    num_safe += 1;
+                                }
+                                max_size = max_size.max(sz);
+                                sum_sizes += sz;
+                            }
+                        }
+                        if num_safe > 1 {
+                            continue;
+                        }
+                        // Count tied winners.
+                        let mut num_winners = 0;
+                        let mut best_winner_price = 0;
+                        for (i, &sz) in self.chain_sizes.iter().enumerate() {
+                            if (chain_mask & (1 << i)) != 0 && sz == max_size {
+                                num_winners += 1;
+                                best_winner_price =
+                                    best_winner_price.max(chain_stock_price(i, sum_sizes));
+                            }
+                        }
+                        for (i, &sz) in self.chain_sizes.iter().enumerate() {
+                            if (chain_mask & (1 << i)) != 0 && (sz < max_size || num_winners > 1) {
+                                metrics.merge_loser_triggers[i] += 1;
+                                let loser_price = chain_stock_price(i, sz);
+                                if best_winner_price > 2 * loser_price {
+                                    metrics.merge_arb_triggers[i] +=
+                                        (best_winner_price - 2 * loser_price) as f64 / 200.0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        metrics
+    }
+    /// Returns a bitmask of chains within Manhattan distance 2 of `tile` (for evaluating LoneHotel setup).
+    pub(crate) fn chains_within_two(&self, tile: Tile) -> u8 {
+        let mut mask = 0u8;
+        let r0 = tile.0 as isize;
+        let c0 = tile.1 as isize;
+        for dr in -2..=2isize {
+            let max_dc = 2 - dr.abs();
+            for dc in -max_dc..=max_dc {
+                if dr == 0 && dc == 0 {
+                    continue;
+                }
+                let r = r0 + dr;
+                let c = c0 + dc;
+                if r >= 0
+                    && r < GRID_HEIGHT as isize
+                    && c >= 0
+                    && c < GRID_WIDTH as isize
+                    && let Some(idx) = self.grid[r as usize][c as usize].to_chain_index()
+                {
+                    mask |= 1 << idx;
+                }
+            }
+        }
+        mask
     }
     pub(crate) fn tile_effect(&self, tile: Tile) -> TileEffect {
         let neighbors = grid_neighbors(tile, &self.grid);
