@@ -1,5 +1,14 @@
-#!/usr/bin/env python3
-from typing import Sequence
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = [
+#     "matplotlib",
+#     "numpy",
+#     "pandas",
+#     "scipy",
+# ]
+# ///
+from collections.abc import Sequence
 import sys
 import numpy as np
 import pandas as pd
