@@ -1,7 +1,7 @@
 mod eval;
 
 use blau_api::AiLevel;
-use rand::Rng;
+use rand::RngExt;
 use rand::seq::{IndexedRandom, IteratorRandom};
 
 use crate::game::{
@@ -91,8 +91,7 @@ impl Agent for RandomAgent {
                 }
                 let mut buy_order = [0; MAX_NUM_CHAINS];
                 let mut buy_price = 0;
-                for &chain_idx in buyable_shares[..num_buyable].choose_multiple(&mut rng, BUY_LIMIT)
-                {
+                for &chain_idx in buyable_shares[..num_buyable].sample(&mut rng, BUY_LIMIT) {
                     let price = game.stock_price(chain_idx);
                     if buy_price + price <= my_cash {
                         buy_price += price;
